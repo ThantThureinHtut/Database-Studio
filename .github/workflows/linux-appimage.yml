@@ -1,0 +1,89 @@
+name: Linux AppImage
+
+"on":
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/linux-appimage.yml
+      - packaging/linux/build-appimage.sh
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      IMAGE: DataStudio-0.1.0-preview.1-linux-x86_64.AppImage
+      DEB_URL: https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-candidate-ubuntu-amd64-51433bc717cc.deb
+      BINARY_SHA256: 87b5620770d585432cb85b4d65385882dda73c93695079cd84a13edd94816f2d
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Download and verify the packaging inputs
+        run: |
+          mkdir -p target/appimage
+          cd target/appimage
+          curl -fsSLo preview.deb "$DEB_URL"
+          curl -fsSLo appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          curl -fsSLo runtime-x86_64 https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64
+          sha256sum -c <<'CHECKSUMS'
+          feff8f3fd931da9fb0ec95cf87df437e0eef1ee777a1dc9e933a752b0df18c70  preview.deb
+          e8c1169c4af66c3184d7ee110713d4be04befe671fa358e2c1591ee840553b03  appimagetool
+          617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46  runtime-x86_64
+          CHECKSUMS
+          chmod +x appimagetool
+      - name: Build and verify the AppImage payload
+        run: |
+          cd target/appimage
+          sh ../../packaging/linux/build-appimage.sh preview.deb ./appimagetool ./runtime-x86_64 "$IMAGE"
+          "./$IMAGE" --appimage-extract >/dev/null
+          printf '%s  %s\n' "$BINARY_SHA256" squashfs-root/usr/bin/datastudio-candidate | sha256sum -c
+          test -f squashfs-root/usr/share/doc/datastudio-candidate/LICENSE
+          readelf --version-info squashfs-root/usr/bin/datastudio-candidate |
+            grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1
+          sha256sum "$IMAGE" > SHA256SUMS-AppImage
+      - name: Check the Fedora desktop startup
+        run: |
+          docker run --rm --platform linux/amd64 -e IMAGE \
+            -v "$PWD/target/appimage:/packages:ro" \
+            fedora@sha256:f01112b9a1f1d0504ad962d9adfa401425033f8ab067e0a821904ebdde5b8ca5 bash -se <<'FEDORA'
+          dnf -qy install mesa-vulkan-drivers vulkan-loader openssl-libs libX11 libxcb libxkbcommon libxkbcommon-x11 libXrandr libXcursor libXi libXinerama fontconfig dejavu-sans-fonts dbus-daemon xorg-x11-server-Xvfb xwininfo
+          export DISPLAY=:37
+          export DATASTUDIO_SESSION_FILE=/tmp/datastudio-appimage-test/session.json
+          export XDG_RUNTIME_DIR=/tmp/datastudio-appimage-test/runtime
+          mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+          Xvfb "$DISPLAY" -screen 0 1280x800x24 -nolisten tcp &
+          display=$!
+          trap 'kill "$display" 2>/dev/null || true' EXIT
+          for attempt in {1..20}; do
+            if xwininfo -root >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          dbus-run-session -- "/packages/$IMAGE" --appimage-extract-and-run > /tmp/datastudio.log 2>&1 &
+          app=$!
+          trap 'kill "$app" "$display" 2>/dev/null || true' EXIT
+          for attempt in {1..40}; do
+            if xwininfo -root -tree | grep -F '"DataStudio"'; then
+              sleep 2
+              kill -0 "$app"
+              xwininfo -root -tree | grep -F '"DataStudio"'
+              exit 0
+            fi
+            if ! kill -0 "$app" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          cat /tmp/datastudio.log
+          exit 1
+          FEDORA
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DataStudio-Linux-AppImage
+          path: |
+            target/appimage/*.AppImage
+            target/appimage/SHA256SUMS-AppImage
+          if-no-files-found: error
+          compression-level: 0
