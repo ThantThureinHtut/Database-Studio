@@ -23,6 +23,22 @@ def remote_assets(release, local):
     return set(existing)
 
 
+def eligible_for_latest(version, releases):
+    if "-" in version:
+        return False
+    current = tuple(map(int, version.split(".")))
+    for release in releases:
+        tag = release["tag_name"]
+        # Historical releases can have custom tags. Compare conventional stable versions only.
+        if release["draft"] or release["prerelease"] or not tag.startswith("v"):
+            continue
+        parts = tag[1:].split(".")
+        if len(parts) == 3 and all(part.isascii() and part.isdigit() for part in parts):
+            if tuple(map(int, parts)) > current:
+                return False
+    return True
+
+
 def publish(directory):
     env = os.environ
     if env["GITHUB_EVENT_NAME"] != "push" or env["GITHUB_REF_TYPE"] != "tag":
@@ -51,10 +67,13 @@ def publish(directory):
     local = {name: directory / name for name in packages | {"SHA256SUMS"}}
     endpoint = f"repos/{repo}/releases"
     marker = f"<!-- DataStudio native release {tag} {revision} -->"
-    def read_release():
+    def list_releases():
         # The /tags endpoint can omit a draft. Authenticated listings include drafts.
         pages = json.loads(candidate.output("gh", "api", "--paginate", "--slurp", endpoint + "?per_page=100"))
-        matches = [r for page in pages for r in page if r["tag_name"] == tag]
+        return [r for page in pages for r in page]
+
+    def read_release():
+        matches = [r for r in list_releases() if r["tag_name"] == tag]
         if not matches:
             return None
         if len(matches) != 1:
@@ -90,10 +109,11 @@ def publish(directory):
     release = read_release()
     if release is None or not release["draft"] or remote_assets(release, local) != set(local):
         raise ValueError("The draft must contain exactly the verified assets before publication")
+    make_latest = eligible_for_latest(version, list_releases())
     verify_tag()
     subprocess.run(["gh", "api", "--method", "PATCH", f"{endpoint}/{release['id']}",
                     "-F", "draft=false", "-F", f"prerelease={str(prerelease).lower()}",
-                    "-f", f"make_latest={str(not prerelease).lower()}", "--silent"], check=True)
+                    "-f", f"make_latest={str(make_latest).lower()}", "--silent"], check=True)
     published = read_release()
     if published is None or published["draft"] or remote_assets(published, local) != set(local):
         raise ValueError("Published release verification failed")

@@ -70,6 +70,14 @@ class ReleaseTests(unittest.TestCase):
                 publish.remote_assets({"assets": [asset, asset]}, local)
 
 
+    def test_stable_backport_preserves_the_newer_update(self):
+        releases = [{"tag_name":"v2.0.1", "draft":False, "prerelease":False},
+                    {"tag_name":"v3.0.0", "draft":True, "prerelease":False}]
+        self.assertFalse(publish.eligible_for_latest("1.9.4", releases))
+        self.assertFalse(publish.eligible_for_latest("2.0.2-rc.1", releases))
+        self.assertTrue(publish.eligible_for_latest("2.0.2", releases))
+        self.assertTrue(publish.eligible_for_latest("1.0.0", []))
+
     def test_publish_validates_draft_before_switching_visibility(self):
         for version, moved in (("1.2.3-preview.1", False), ("1.2.3", False), ("1.2.3-rc.1", True)):
             with self.subTest(version=version), tempfile.TemporaryDirectory() as temp:
