@@ -4,9 +4,11 @@
 
 <p align="center">An open-source desktop database client for PostgreSQL, MySQL, SQL Server, SQLite, MongoDB and Redis.</p>
 
-<p align="center"><a href="#download">Download</a> · <a href="#get-started">Quick start</a> · <a href="docs/native-ui.md">User guide</a> · <a href="CONTRIBUTING.md">Contribute</a></p>
+<p align="center"><a href="#download">Download</a> · <a href="#why-choose-datastudio">Why DataStudio?</a> · <a href="#get-started">Quick start</a> · <a href="docs/native-ui.md">User guide</a> · <a href="CONTRIBUTING.md">Contribute</a></p>
 
-![DataStudio on macOS showing a selected SQL query and three sample customer rows in Database Output](docs/assets/screenshots/results.png)
+![DataStudio on macOS opening the offline sample workspace, running a selected SQL query and displaying the customer rows](docs/assets/screenshots/sample-workflow.gif)
+
+[Follow the steps](#get-started) · [View the results as a still image](docs/assets/screenshots/results.png)
 
 ## Download
 
@@ -20,6 +22,14 @@
 | Ubuntu 24.04 x64 | [Download DEB](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-candidate-ubuntu-amd64-51433bc717cc.deb) | Open the downloaded package in App Center to install it. |
 
 These preview builds are intended for evaluation with sample data. The Mac builds are locally signed and lack Apple notarization. The Windows and Ubuntu packages lack a publisher signature.
+
+## Why choose DataStudio?
+
+- **Inspect several databases in one place.** Use the same Explorer to check a local SQLite table, browse MongoDB documents or look up a known Redis key. Production Redis connections let you inspect a permitted key without listing other key names.
+- **Try the workflow before sharing credentials.** The offline workspace includes tables, query files and sample records. You can run the example below without setting up a server or entering a database password.
+- **Keep the desktop install small.** On Apple Silicon, the DataStudio Preview 1 app bundle contained **55.7 MB** of files. On the same Mac, the installed DataGrip 2026.3.1 bundle contained **3.45 GB**, including its bundled runtime. DataGrip also offers SQL inspections and refactoring for teams that need a full database IDE. [Measurement method](docs/architecture.md#mac-app-bundle-size) · [DataGrip features](https://www.jetbrains.com/datagrip/features/)
+
+**How fast is a SQLite binary preview?** On an Apple M1, the median time to read a page containing a 600,000-byte binary value fell from **771 µs to 530 µs** after DataStudio changed how it formats binary data. That is **31% less time** than the earlier DataStudio build on the same workload. Query speed against other database clients has yet to be benchmarked. [Fixture and benchmark command](docs/architecture.md#resource-budgets-and-measurement)
 
 ## Get started
 

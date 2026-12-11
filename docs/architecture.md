@@ -69,7 +69,7 @@ Live SQLite reads keep up to 256 whole rows within a 2 MiB result budget. A BLOB
 
 The reader fills the hex display in one pre-sized byte buffer. To time the full read, run `cargo test --locked --release --bin datastudio time_sqlite_blob_page -- --ignored --nocapture`. The fixture contains two 600,000-byte BLOBs. One fits on the page. The test uses five warm-up reads and then reports the median and p95 over 30 reads.
 
-On an Apple M1 running macOS 27.2.1 with bundled SQLite 3.54.1, the previous release build read that page in 771 µs median and 785 µs p95. With the new formatter and release profile it took 520 µs median and 535 µs p95. Testing the optimized build first in a second timing run gave medians of 524 µs and 773 µs respectively. The app crate uses Rust's size optimization in release builds. Dependencies retain their existing optimization. The signed arm64 executable fell from 56,428,080 to 54,952,432 bytes. The corresponding candidate ZIP including notices and the project license fell from 18,614,057 to 17,925,608 bytes. These measurements cover the local fixture and Apple Silicon package.
+On an Apple M1 running macOS 27.2.1 with bundled SQLite 3.54.1, the previous release build read that page in 771 µs median and 785 µs p95. With the new formatter and release profile it took 520 µs median and 535 µs p95. Testing the optimized build first in a second timing run gave medians of 524 µs and 773 µs respectively. A separate verification of the integrated preview build recorded 530 µs median and 542 µs p95. The README uses this last measurement against the 771 µs baseline. The app crate uses Rust's size optimization in release builds. Dependencies retain their existing optimization. The signed arm64 executable fell from 56,428,080 to 54,952,432 bytes. The corresponding candidate ZIP including notices and the project license fell from 18,614,057 to 17,925,608 bytes. These measurements cover the local fixture and Apple Silicon package.
 
 Start the prototype benchmarks with two active reads and one foreground console per profile, two queued pages per stream and a shared 16 MiB decoded-result cache per workspace. These are tuning proposals. Apply a process-wide cap across workspaces and measure driver buffers separately. Bound bytes before large field decoding where supported. When a driver cannot bound a large value, fetch a capped preview through a dialect-specific projection or disable the unbounded browsing path. Fetch full blobs only on explicit request with a size limit. Release leases on close. Fairly schedule metadata and foreground work.
 
@@ -107,3 +107,15 @@ Release checks include composite tuples, shared targets, missing or hidden endpo
 ## Engine workspaces
 
 Each profile binds an engine, dialect, namespace and generation. Its adapter declares the presentation capabilities for query files and object designers. Shared editor and result surfaces consume those capabilities. Query conversion is a separate pure preview service. See the [architecture boxes and dialect workflow](dialect-workflow.md) for boundaries, mappings and release checks.
+
+
+## Mac app bundle size
+
+The Apple Silicon DataStudio 0.1.0 Preview 1 bundle from the [published ZIP](https://github.com/ThantThureinHtut/Database-Studio/releases/tag/v0.1.0-preview.1) contained 55,713,020 bytes of regular files. A local Apple Silicon installation of DataGrip 2026.3.1 (build DB-263.8311.197) contained 3,451,234,536 bytes, including its runtime. The measurement covers the complete contents of each `.app` and excludes user settings, downloaded drivers and caches stored outside the bundle. MB and GB are decimal units. Package contents vary by release and architecture.
+
+To repeat on macOS, extract the release for your architecture and pass the path of each app to this command. It sums file lengths, skips symlinks and counts hard-linked files once.
+
+```sh
+find "/path/to/Application.app" -type f -exec stat -f '%d %i %z' {} + |
+  awk '!seen[$1 ":" $2]++ { bytes += $3 } END { printf "%.0f bytes\n", bytes }'
+```
