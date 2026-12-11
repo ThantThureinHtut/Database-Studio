@@ -1,8 +1,10 @@
 # DataStudio
 
-DataStudio is a native macOS database workbench built with Rust and GPUI. It connects to SQLite, PostgreSQL, MySQL, SQL Server, MongoDB, and Redis. You can inspect live databases, or try the sample data offline.
+DataStudio is an open-source desktop database workbench built with Rust and GPUI. It targets Windows x64, Ubuntu x64 and macOS on Apple Silicon and Intel. It connects to SQLite, PostgreSQL, MySQL, SQL Server, MongoDB, and Redis. You can inspect live databases, or try the sample data offline.
 
 ## Get started
+
+Source releases are available from [GitHub Releases](https://github.com/ThantThureinHtut/Database-Studio/releases). GitHub Actions builds separate test packages for each desktop target. The Mac test packages use local signatures and have no Apple notarization. [Build requirements and platform checks](docs/native-release.md)
 
 On macOS 15 or later, install full Xcode and the Rust toolchain pinned in this repo, then run `make run` from this folder. The local app builds to `target/macos/DataStudio.app`. [Build and troubleshooting](docs/project-guide.md#build-and-troubleshoot) · [Platform and release checks](docs/native-release.md)
 
