@@ -747,7 +747,8 @@ impl Statement<'_> {
         let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), length) };
         let mut display = vec![b'\''; display_len];
         display[0] = b'X';
-        for (digits, &byte) in display[2..display_len - 1].chunks_exact_mut(2).zip(bytes) {
+        let (pairs, _) = display[2..display_len - 1].as_chunks_mut::<2>();
+        for (digits, &byte) in pairs.iter_mut().zip(bytes) {
             digits[0] = HEX[usize::from(byte >> 4)];
             digits[1] = HEX[usize::from(byte & 15)];
         }
