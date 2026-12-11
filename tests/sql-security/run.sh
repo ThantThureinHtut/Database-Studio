@@ -79,7 +79,8 @@ network_created=true
 
 postgres_image=postgres@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0
 mysql_image=mysql@sha256:32e5836cf9530d670b55a27114f647c7d6bca27efacb87b47f83b41e7362c378
-sqlserver_image=mcr.microsoft.com/mssql/server@sha256:4525e3efac9f3e241cb003bb2ff2a82818b502f37e12049d788b1a9fa7e13b7f
+# SQL Server 2022 CU28 GDR1 for Ubuntu 22.04, registry manifest (not a local image ID).
+sqlserver_image=mcr.microsoft.com/mssql/server@sha256:aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff
 
 # These commands authenticate only inside the new container. Bootstrap SQL is
 # sent through stdin. Its generated credentials stay out of command arguments.
