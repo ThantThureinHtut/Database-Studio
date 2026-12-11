@@ -1,0 +1,64 @@
+name: Windows Setup
+
+"on":
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/windows-setup.yml
+      - packaging/windows/**
+      - tests/windows-setup.ps1
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      SETUP_NAME: DataStudio-0.1.0-preview.1-windows-x64-setup.exe
+      PORTABLE_URL: https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-candidate-windows-x64-51433bc717cc.zip
+      PORTABLE_SHA256: 6bc32bbc69fad7d889a3cc3c9863df45f3048d5da78641e9de88c36f48084530
+      EXE_SHA256: ba7cfaf34925f811b8c8d79b1cb4f3be1396c2423d98fc8e9364477ccbe08c39
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Verify the published Windows payload
+        shell: pwsh
+        run: |
+          $root = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\datastudio-installer"
+          $zip = Join-Path $root.FullName 'portable.zip'
+          curl.exe -fsSLo $zip $env:PORTABLE_URL
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download the verified preview ZIP.' }
+          if ((Get-FileHash $zip).Hash -ne $env:PORTABLE_SHA256) { throw 'Portable ZIP checksum mismatch.' }
+          Expand-Archive $zip -DestinationPath $root.FullName
+          $payload = Join-Path $root.FullName 'DataStudio'
+          if ((Get-FileHash (Join-Path $payload 'DataStudio.exe')).Hash -ne $env:EXE_SHA256) {
+            throw 'Portable executable checksum mismatch.'
+          }
+          "DATASTUDIO_PAYLOAD=$payload" >> $env:GITHUB_ENV
+      - name: Compile Setup
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          $out = New-Item -ItemType Directory -Force 'target\windows-setup'
+          & $iscc "/DPayloadDir=$env:DATASTUDIO_PAYLOAD" "/O$($out.FullName)" 'packaging\windows\DataStudio.iss'
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with code $LASTEXITCODE." }
+          $file = Join-Path $out.FullName $env:SETUP_NAME
+          $digest = (Get-FileHash $file).Hash.ToLowerInvariant()
+          "$digest  $env:SETUP_NAME" | Set-Content -Encoding ascii (Join-Path $out.FullName 'SHA256SUMS-Windows-Setup')
+      - name: Verify install, launch and uninstall
+        shell: pwsh
+        run: |
+          $installer = (Resolve-Path "target\windows-setup\$env:SETUP_NAME").Path
+          ./tests/windows-setup.ps1 -Installer $installer -ExecutableHash $env:EXE_SHA256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DataStudio-Windows-Setup
+          path: |
+            target/windows-setup/*.exe
+            target/windows-setup/SHA256SUMS-Windows-Setup
+          if-no-files-found: error
+          compression-level: 0
