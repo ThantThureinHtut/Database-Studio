@@ -1,0 +1,86 @@
+name: Release packages
+
+"on":
+  push:
+    tags: ['v*']
+  # Build all packages and check the same gates, without creating a release.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: python3 tests/release-assets.py
+      - id: version
+        name: Check the tag against the locked Cargo version
+        run: |
+          args=()
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then args=(--tag "$GITHUB_REF_NAME"); fi
+          version=$(python3 packaging/release/assets.py version "${args[@]}")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+  native:
+    needs: version
+    uses: ./.github/workflows/native-check.yml
+    with:
+      build_release: true
+  database:
+    needs: version
+    uses: ./.github/workflows/database-security.yml
+  assemble:
+    needs: [version, native, database]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Check every native artifact and produce one checksum list
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --pattern 'release-*' --dir target/downloads
+          python3 packaging/release/assets.py assemble target/downloads target/distribution
+          (cd target/distribution && sha256sum --strict -c SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DataStudio-${{ needs.version.outputs.version }}-verified
+          path: target/distribution/
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    needs: [version, assemble]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Publish after verifying the complete release draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name "DataStudio-$VERSION-verified" --dir target/distribution
+          python3 packaging/release/publish.py target/distribution

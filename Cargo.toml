@@ -1,6 +1,6 @@
 [package]
 name = "datastudio"
-version = "0.1.0"
+version = "0.1.1-preview.1"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -16,8 +16,10 @@ gpui-kit = { version = "=0.12.0", features = ["tree-sitter-sql"] }
 libsqlite3-sys = { version = "=0.40.0", default-features = false }
 lsp-types = "=0.97.0"
 mongodb = { version = "=3.10.2", default-features = false, features = ["compat-3-0-0", "rustls-tls", "redact-errors"] }
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider"] }
 redis = { version = "=1.2.0", default-features = false, features = ["tokio-comp"] }
 rustls = { version = "=0.23.47", default-features = false, features = ["ring"] }
+semver = "=1.0.28"
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "tls-native-tls", "postgres", "mysql", "sqlite-bundled"] }

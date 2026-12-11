@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Installer,
-    [Parameter(Mandatory)][string]$ExecutableHash
+    [Parameter(Mandatory)][string]$ExecutableHash,
+    [string]$ExpectedVersion
 )
 
 $ErrorActionPreference = 'Stop'
@@ -31,6 +32,7 @@ if ($link.TargetPath -ne $exe -or $link.WorkingDirectory -ne $installRoot) {
     throw 'Start menu shortcut points outside the installation.'
 }
 $entry = Get-ItemProperty $uninstallKey
+if ($ExpectedVersion -and $entry.DisplayVersion -ne $ExpectedVersion) { throw "Incorrect installed release version." }
 if ($entry.DisplayName -notmatch '^DataStudio( |$)' -or $entry.NoRemove -eq 1) {
     throw 'DataStudio is missing its per-user uninstall entry.'
 }

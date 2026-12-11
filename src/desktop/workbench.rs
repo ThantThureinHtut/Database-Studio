@@ -11,6 +11,7 @@ mod session;
 mod tab_menu;
 mod tab_surfaces;
 mod tables;
+mod updates;
 
 use self::explorer::{Explorer, ExplorerProfile, NodeKind};
 use self::panes::{
@@ -188,6 +189,7 @@ pub struct Workbench {
     session_store: Option<session::Store>,
     session_revision: u64,
     quit_in_progress: bool,
+    updates: updates::Updates,
     query_path_change: Option<PathChange>,
     row_dialogs: Vec<(AnyWindowHandle, WeakEntity<RowTool>)>,
     _appearance_subscription: Subscription,
@@ -568,6 +570,7 @@ impl Workbench {
             session_store,
             session_revision: 0,
             quit_in_progress: false,
+            updates: updates::Updates::default(),
             query_path_change: None,
             row_dialogs: Vec::new(),
             _appearance_subscription: subscription,
@@ -1202,6 +1205,13 @@ impl Workbench {
                     })),
             )
             .child(div().flex_1())
+            .when(super::updates::Target::current().is_some(), |bar| {
+                bar.child(self.update_button(
+                    narrow_shell(window.viewport_size().width),
+                    keyboard,
+                    cx,
+                ))
+            })
             .child(
                 hover_hint(
                     command(

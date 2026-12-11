@@ -255,7 +255,7 @@ impl Job {
     }
 }
 
-fn runtime() -> Option<&'static Runtime> {
+pub(super) fn runtime() -> Option<&'static Runtime> {
     RUNTIME
         .get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()

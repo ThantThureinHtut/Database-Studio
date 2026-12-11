@@ -52,7 +52,8 @@ def verify_mac(app, arch, version):
     with (app / "Contents/Info.plist").open("rb") as stream:
         info = plistlib.load(stream)
     if (info["CFBundleExecutable"] != "datastudio" or info["CFBundleIdentifier"] != "local.datastudio.desktop"
-            or info["CFBundleShortVersionString"] != version or info["LSMinimumSystemVersion"] != "15.0"
+            or info["CFBundleShortVersionString"] != version.partition("+")[0].partition("-")[0]
+            or info.get("DataStudioVersion") != version or info["LSMinimumSystemVersion"] != "15.0"
             or output("xcrun", "lipo", "-archs", binary) != arch):
         raise ValueError("Unexpected candidate identity, minimum macOS version, version or architecture")
     subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
@@ -102,18 +103,20 @@ def package_windows(binary, archive, work):
     return sha256(binary)
 
 
-def package_deb(binary, archive, work, version):
+def package_deb(binary, archive, work, version, *, release=False):
+    package_id = "datastudio" if release else "datastudio-candidate"
+    display_name = "DataStudio" if release else "DataStudio (QA Candidate)"
     with binary.open("rb") as stream:
         header = stream.read(20)
     if len(header) != 20 or header[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<H", header, 18)[0] != 62:
         raise ValueError("Expected an amd64 Linux executable")
-    tree = work / "debian/datastudio-candidate"
-    executable = tree / "usr/bin/datastudio-candidate"
+    tree = work / "debian" / package_id
+    executable = tree / "usr/bin" / package_id
     executable.parent.mkdir(parents=True)
     shutil.copyfile(binary, executable)
     executable.chmod(0o755)
     subprocess.run(["strip", "--strip-unneeded", executable], check=True)
-    docs = tree / "usr/share/doc/datastudio-candidate"
+    docs = tree / "usr/share/doc" / package_id
     docs.mkdir(parents=True)
     for name, source in LICENSE_FILES.items():
         shutil.copyfile(source, docs / name)
@@ -121,18 +124,18 @@ def package_deb(binary, archive, work, version):
     with (docs / "copyright").open("wb") as copyright_file:
         for name, source in LICENSE_FILES.items():
             copyright_file.write(name.encode("ascii") + b"\n\n" + source.read_bytes() + b"\n\n")
-    desktop = tree / "usr/share/applications/datastudio-candidate.desktop"
+    desktop = tree / "usr/share/applications" / (package_id + ".desktop")
     desktop.parent.mkdir(parents=True)
-    desktop.write_text("[Desktop Entry]\nType=Application\nName=DataStudio (QA Candidate)\n"
-                       "Exec=/usr/bin/datastudio-candidate\nIcon=datastudio-candidate\n"
+    desktop.write_text(f"[Desktop Entry]\nType=Application\nName={display_name}\n"
+                       f"Exec=/usr/bin/{package_id}\nIcon={package_id}\n"
                        "Categories=Development;Database;\nTerminal=false\n")
-    icon = tree / "usr/share/icons/hicolor/scalable/apps/datastudio-candidate.svg"
+    icon = tree / "usr/share/icons/hicolor/scalable/apps" / (package_id + ".svg")
     icon.parent.mkdir(parents=True)
     shutil.copyfile(ROOT / "packaging/macos/DataStudio.svg", icon)
-    control = ("Package: datastudio-candidate\nVersion: " + version + "\nArchitecture: amd64\n"
-               "Maintainer: DataStudio QA <qa@localhost.invalid>\n"
-               "Description: DataStudio desktop database workbench for QA\n")
-    (work / "debian/control").write_text("Source: datastudio-candidate\n\n" + control)
+    control = (f"Package: {package_id}\nVersion: {version}\nArchitecture: amd64\n"
+               "Maintainer: DataStudio contributors <noreply@github.com>\n"
+               f"Description: {display_name} desktop database workbench\n")
+    (work / "debian/control").write_text(f"Source: {package_id}\n\n" + control)
     (tree / "DEBIAN").mkdir()
     generated = output("dpkg-shlibdeps", "-O", "-e" + str(executable.relative_to(work)), cwd=work)
     deps = generated.removeprefix("shlibs:Depends=")
@@ -185,7 +188,7 @@ def main():
             binary_hash = package_windows(binary, archive, work)
         else:
             timestamp = output("git", "show", "-s", "--format=%ct", "HEAD")
-            binary_hash = package_deb(binary, archive, work, f"{version}~qa{timestamp}.{revision[:12]}")
+            binary_hash = package_deb(binary, archive, work, f"{version.replace('-', '~', 1)}~qa{timestamp}.{revision[:12]}")
         digest = sha256(archive)
         evidence = {"status": "QA candidate", "platform": args.platform, "version": version,
                     "source_head": revision, "clean_checkout": clean,

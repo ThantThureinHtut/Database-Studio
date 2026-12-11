@@ -11,6 +11,7 @@ mod storage;
 mod theme;
 mod toast;
 mod tools;
+mod updates;
 mod workbench;
 
 use gpui_kit::*;
@@ -139,6 +140,7 @@ pub fn launch() {
                     open_window(workbench_window_options(cx), cx, |window, cx| {
                         window.set_window_title("DataStudio");
                         let view = cx.new(|cx| workbench::Workbench::new(window, cx, session));
+                        view.update(cx, |view, cx| view.schedule_update_checks(window, cx));
                         let owner = view.downgrade();
                         window.on_window_should_close(cx, move |window, cx| {
                             let owner = owner.clone();

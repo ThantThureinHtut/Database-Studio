@@ -32,7 +32,7 @@ def windows_visible(pid):
     return any(visible)
 
 
-def run(artifacts):
+def run(artifacts, executable=None):
     metadata = json.loads((artifacts / "candidate.json").read_text())
     archive = artifacts / metadata["archive"]
     target = metadata["platform"]
@@ -41,8 +41,11 @@ def run(artifacts):
         env = dict(os.environ, DATASTUDIO_SESSION_FILE=str(work / "fresh" / "session.json"))
         (work / "fresh").mkdir()
         if target.startswith("macos-") and sys.platform == "darwin":
-            subprocess.run(["ditto", "-x", "-k", archive, work], check=True)
-            app = work / "DataStudio.app"
+            if executable:
+                app = executable.parents[2]
+            else:
+                subprocess.run(["ditto", "-x", "-k", archive, work], check=True)
+                app = work / "DataStudio.app"
             subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
             binary = app / "Contents/MacOS/datastudio"
             probe = work / "window-check"
@@ -51,14 +54,17 @@ def run(artifacts):
             def has_window(pid):
                 return subprocess.run([probe, str(pid)]).returncode == 0
         elif target == "windows-x64" and sys.platform == "win32":
-            with zipfile.ZipFile(archive) as package:
-                package.extractall(work)
-            binary = work / "DataStudio/DataStudio.exe"
+            if executable:
+                binary = executable
+            else:
+                with zipfile.ZipFile(archive) as package:
+                    package.extractall(work)
+                binary = work / "DataStudio/DataStudio.exe"
             has_window = windows_visible
         elif target == "ubuntu-amd64" and sys.platform == "linux":
             # The workflow owns the fresh Xvfb display. The launcher sets the
             # workbench title after initializing its shared native window.
-            binary = Path("/usr/bin/datastudio-candidate")
+            binary = executable or Path("/usr/bin/datastudio-candidate")
             env.pop("WAYLAND_DISPLAY", None)
             runtime = work / "runtime"
             runtime.mkdir(mode=0o700)
@@ -95,4 +101,6 @@ def run(artifacts):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("artifacts", type=Path)
-    run(parser.parse_args().artifacts.resolve())
+    parser.add_argument("--executable", type=Path, help="installed or freshly extracted release executable")
+    args = parser.parse_args()
+    run(args.artifacts.resolve(), args.executable.resolve() if args.executable else None)

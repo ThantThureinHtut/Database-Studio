@@ -2,6 +2,14 @@
 
 DataStudio ships by platform and architecture. A passing build qualifies that artifact for testing. A supported release also needs native install and use, security review, and a package the operating system trusts.
 
+## Publish a version tag
+
+Set the version in `Cargo.toml` and refresh `Cargo.lock`. Commit both files before tagging. Use `v` followed by that exact version, for example `v0.1.1-preview.1`. Version tags support prereleases and omit SemVer build metadata. Restrict creation and changes of release tags to trusted maintainers in GitHub repository rules. Pushing a tag starts the [release workflow](../.github/workflows/release.yml), which builds and tests the tag’s source. It publishes on GitHub after all required native, dependency and database security checks pass.
+
+The release includes two macOS DMGs, Windows Setup and Portable EXEs, the Ubuntu DEB, the Linux x86-64 AppImage and one `SHA256SUMS` file. Mac packages currently use local signatures. Windows and Linux files lack a publisher signature. Keep this signing status visible in the release notes.
+
+Use **Run workflow** from GitHub Actions to test packaging and checks before pushing a tag. Manual runs store the packages as workflow artifacts. Preview builds can offer newer previews and stable releases. Stable builds check GitHub’s latest stable release. [App update behavior](native-ui.md#check-for-app-updates)
+
 ## Build and check
 
 | Target | Build checks | Required native evidence |

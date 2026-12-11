@@ -3,9 +3,14 @@ name: Native checks
 "on":
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      build_release:
+        description: Build and test the six release downloads on their native runners
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -121,6 +126,20 @@ jobs:
         with:
           name: DataStudio-candidate-${{ matrix.platform }}-${{ github.sha }}-${{ github.run_attempt }}
           path: target/qa-package/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+      - name: Build and open the final release packages
+        if: inputs.build_release
+        shell: bash
+        run: ${{ matrix.python || 'python3' }} packaging/release/build.py "${{ matrix.platform }}" target/qa-package target/release-assets
+      - name: Upload the checked release files
+        if: inputs.build_release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.platform }}
+          path: target/release-assets/
+          overwrite: true
           if-no-files-found: error
           retention-days: 14
           compression-level: 0

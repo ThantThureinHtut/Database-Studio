@@ -22,6 +22,12 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m 644 "$assets/DataStudio.icns" "$app/Contents/Resources/DataStudio.icns"
 install -m 755 "$binary" "$app/Contents/MacOS/datastudio"
 install -m 644 "$assets/Info.plist" "$app/Contents/Info.plist"
+version="$(cargo metadata --manifest-path "$assets/../../Cargo.toml" --locked --offline --no-deps --format-version 1 |
+    python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "datastudio"))')"
+numeric=${version%%[-+]*}
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $numeric" "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $numeric" "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :DataStudioVersion string $version" "$app/Contents/Info.plist"
 if [ -z "$workbench" ]; then
     # Keep the Cargo executable intact for local debugging. Strip the packaged
     # copy before the signature is applied.

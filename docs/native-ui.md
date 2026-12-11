@@ -2,6 +2,12 @@
 
 DataStudio uses GPUI and Rust for the native workbench. The app offers six offline sample profiles, an Explorer, data and query tabs, and preview tools for structure, row changes, relationships, conversion and seeding. The interface uses the system font, Lucide icons, and System, Light and Dark appearance. Query contents, table text, schema identifiers and SQL, and relationship tables use bundled JetBrains Mono. The editor colors SQL, MongoDB JSON, and Redis commands and keys.
 
+## Check for app updates
+
+DataStudio checks GitHub shortly after opening and every six hours while it stays open. The toolbar’s download icon also checks on demand. When a newer compatible release is available, choose a package to download in your browser or select **Later**. Open **Update available** in the toolbar to return to the choices. Windows offers Setup or Portable. Linux offers AppImage or Ubuntu DEB. macOS offers the DMG for the running app’s architecture.
+
+The check sends the app version to GitHub along with normal network request metadata. It uses public release metadata and keeps database details out of the request. Set `DATASTUDIO_CHECK_UPDATES=0` in the launch environment to turn off scheduled checks. The toolbar still supports checks on demand. Verify the downloaded package using the release checksums and follow your operating system’s installation steps. [DataStudio releases](https://github.com/ThantThureinHtut/Database-Studio/releases)
+
 ## Connect to a real database
 
 Start with **Connect to a database** for a server, **Open a SQLite file** for an existing local file, or **Try sample data** for the offline demo. You can also use **New connection → Live** from any workspace. Select your engine and enter a profile name. For a server, enter its host, port, database where applicable, and login.

@@ -2,7 +2,7 @@
 set -eu
 
 if [ "$#" -ne 4 ]; then
-    echo "Usage: $0 PREVIEW.deb APPIMAGETOOL TYPE2_RUNTIME OUTPUT.AppImage" >&2
+    echo "Usage: $0 PACKAGE.deb APPIMAGETOOL TYPE2_RUNTIME OUTPUT.AppImage" >&2
     exit 2
 fi
 
@@ -16,31 +16,26 @@ case "$output" in
 esac
 test ! -e "$output"
 test "$(dpkg-deb -f "$deb" Architecture)" = amd64
-test "$(dpkg-deb -f "$deb" Package)" = datastudio-candidate
+package=$(dpkg-deb -f "$deb" Package)
+case "$package" in datastudio|datastudio-candidate) ;; *) exit 1 ;; esac
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 appdir="$work/DataStudio.AppDir"
 mkdir "$appdir"
 dpkg-deb -x "$deb" "$appdir"
-test -x "$appdir/usr/bin/datastudio-candidate"
-ln -s usr/share/icons/hicolor/scalable/apps/datastudio-candidate.svg "$appdir/datastudio-candidate.svg"
-cat > "$appdir/datastudio.desktop" <<'DESKTOP'
+test -x "$appdir/usr/bin/$package"
+ln -s "usr/share/icons/hicolor/scalable/apps/$package.svg" "$appdir/$package.svg"
+cat > "$appdir/datastudio.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
 Name=DataStudio
 Comment=Desktop database client
 Exec=AppRun
-Icon=datastudio-candidate
+Icon=$package
 Categories=Development;Database;
 Terminal=false
 DESKTOP
-cat > "$appdir/AppRun" <<'APPRUN'
-#!/bin/sh
-set -eu
-appdir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
-exec "$appdir/usr/bin/datastudio-candidate" "$@"
-APPRUN
-chmod +x "$appdir/AppRun"
+ln -s "usr/bin/$package" "$appdir/AppRun"
 # Use the supplied runtime so appimagetool needs no download while building.
 ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$tool" --runtime-file "$runtime" "$appdir" "$output"

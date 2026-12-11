@@ -12,7 +12,7 @@
 
 ## Download
 
-**0.1.0 Preview 1**
+**0.1.0 Preview 1** · [Browse all releases](https://github.com/ThantThureinHtut/Database-Studio/releases)
 
 | Platform | Download | How to open |
 | --- | --- | --- |
