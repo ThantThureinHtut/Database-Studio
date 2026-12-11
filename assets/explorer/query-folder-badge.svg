@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" stroke-width=".875">
+  <defs>
+    <rect id="badge-outline" x="9.5" y="8.5" width="5" height="6" rx=".85"/>
+  </defs>
+  <use href="#badge-outline" fill="currentColor" fill-opacity=".11" stroke="currentColor"/>
+  <path d="M11 10.5h2m-2 2h1.25" fill="none" stroke="currentColor" stroke-linecap="round"/>
+</svg>

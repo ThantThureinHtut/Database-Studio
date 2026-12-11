@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1024" height="1024" viewBox="224 224 1600 1600">
+  <title>DataStudio app icon</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0988f5"/>
+      <stop offset="1" stop-color="#0963f7"/>
+    </linearGradient>
+    <path id="server" d="M949 650h537c45 0 76 36 69 80l-9 52c-7 42-39 72-81 72H929
+      c-45 0-76-36-69-80l9-52c7-42 40-72 80-72Z"/>
+  </defs>
+  <path fill="url(#tile)" d="M805 329h438c172 0 240 0 328 61
+    c77 54 123 126 138 213 9 51 10 107 10 202v438c0 95-1 151-10 202
+    c-15 87-61 159-138 213-88 61-156 61-328 61H805c-172 0-240 0-328-61
+    -77-54-123-126-138-213-9-51-10-107-10-202V805c0-95 1-151 10-202
+    15-87 61-159 138-213 88-61 156-61 328-61Z"/>
+  <g fill="#fff">
+    <rect x="538" y="728" width="248" height="94" rx="47"/>
+    <rect x="460" y="945" width="287" height="94" rx="47"/>
+    <rect x="575" y="1162" width="135" height="94" rx="47"/>
+    <use xlink:href="#server"/>
+    <use xlink:href="#server" transform="translate(-40 240)"/>
+    <use xlink:href="#server" transform="translate(-80 480)"/>
+  </g>
+  <g fill="#0e2038">
+    <ellipse cx="1126" cy="752" rx="47" ry="59" transform="rotate(18 1126 752)"/>
+    <ellipse cx="1307" cy="752" rx="47" ry="59" transform="rotate(18 1307 752)"/>
+  </g>
+  <path fill="#1672fb" stroke="#1672fb" stroke-width="24" stroke-linejoin="round"
+    d="M1139 963h76l-51 104h84l-127 166 43-131h-76Z"/>
+</svg>

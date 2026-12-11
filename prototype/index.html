@@ -1,0 +1,586 @@
+<!doctype html>
+<html lang="en" data-appearance="dark" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="studio.css">
+  <link rel="stylesheet" href="connection.css">
+  <title>DB Studio</title>
+</head>
+<body>
+<header class="app-toolbar">
+  <strong class="app-name">DB Studio</strong>
+  <button id="explorer-button" type="button" aria-controls="explorer" aria-expanded="true">Explorer</button>
+  <button id="appearance-button" type="button">Appearance</button>
+</header>
+<aside id="explorer" aria-label="Database explorer">
+  <div class="explorer-heading">
+    <h2>Database Explorer</h2>
+    <button type="button" onclick="openProfile('new', this)" aria-label="New connection" title="New connection">+</button>
+  </div>
+  <p id="empty-tree">No demo connections</p>
+  <div id="profile-list" aria-label="Saved demo connections"></div>
+  <div id="connection-tree" role="tree" aria-label="Database objects" hidden>
+    <div class="explorer-row" id="connection-row">
+      <button id="toggle-tree" class="tree-disclosure" type="button" tabindex="-1" aria-label="Toggle connection objects" aria-controls="connection-children" onclick="toggleTree()">⌄</button>
+      <span class="tree-icon" data-icon="database" aria-hidden="true"></span>
+      <button id="engine" type="button" role="treeitem" data-tree-node="connection" aria-level="1" aria-expanded="true" aria-selected="true" aria-controls="connection-children" onclick="selectExplorerNode(this)" oncontextmenu="openMenu(event)">Connection</button>
+      <button id="connection-actions" class="tree-actions" type="button" tabindex="-1" aria-label="Connection actions" aria-haspopup="menu" aria-expanded="false" onclick="openMenu(event)">⋯</button>
+    </div>
+    <div id="connection-children" role="group">
+      <div class="explorer-row">
+        <button class="tree-disclosure" type="button" tabindex="-1" aria-label="Toggle database objects" onclick="toggleExplorerBranch('database-node')">⌄</button>
+        <span class="tree-icon" data-icon="folder" aria-hidden="true"></span>
+        <button id="database-node" type="button" role="treeitem" data-tree-node="database" aria-level="2" aria-expanded="true" aria-selected="false" aria-controls="database-children" tabindex="-1" onclick="selectExplorerNode(this)">Database</button>
+      </div>
+      <div id="database-children" role="group">
+        <div class="explorer-row">
+          <button class="tree-disclosure" type="button" tabindex="-1" aria-label="Toggle objects" onclick="toggleExplorerBranch('objects-node')">⌄</button>
+          <span class="tree-icon" data-icon="tables" aria-hidden="true"></span>
+          <button id="objects-node" type="button" role="treeitem" data-tree-node="objects" aria-level="3" aria-expanded="true" aria-selected="false" aria-controls="object-children" tabindex="-1" onclick="selectExplorerNode(this)">Tables</button>
+        </div>
+        <div id="object-children" role="group">
+          <div class="explorer-row object-node">
+            <button class="tree-disclosure" type="button" tabindex="-1" aria-label="Toggle table columns" onclick="toggleExplorerBranch('browse-data')">›</button>
+            <span class="tree-icon" data-icon="table" aria-hidden="true"></span>
+            <button id="browse-data" type="button" role="treeitem" data-tree-node="data" aria-level="4" aria-expanded="false" aria-selected="false" aria-controls="column-children" tabindex="-1" onclick="show('data')">customers</button>
+            <button id="object-actions" class="tree-actions" type="button" tabindex="-1" aria-label="Object actions" aria-haspopup="menu" aria-expanded="false">⋯</button>
+          </div>
+          <div id="column-children" role="group" hidden></div>
+        </div>
+      </div>
+      <div class="explorer-row" id="query-tree-row" hidden>
+        <span class="tree-disclosure" aria-hidden="true"></span>
+        <span class="tree-icon" data-icon="file" aria-hidden="true"></span>
+        <button id="query-node" type="button" role="treeitem" data-tree-node="sql" aria-level="2" aria-selected="false" tabindex="-1" onclick="show('sql')" hidden>query.sql</button>
+      </div>
+    </div>
+  </div>
+  <small id="activeEnvironment">Disconnected</small>
+</aside>
+<div id="connection-menu" role="menu" aria-label="Connection actions" hidden>
+  <button role="menuitem" onclick="chooseAction('sql')">New query file</button>
+  <button role="menuitem" onclick="chooseAction('database')">Create database</button>
+  <button role="menuitem" onclick="chooseAction('structure')">Create table</button>
+  <button role="menuitem" onclick="chooseAction('seed')">Seed studio</button>
+  <button role="menuitem" onclick="chooseAction('relationships')">Relationships</button>
+  <button role="menuitem" onclick="chooseAction('convert')">Convert query</button>
+  <button role="menuitem" id="collection-action" onclick="chooseAction('collection')" hidden>Create collection</button>
+  <button role="menuitem" onclick="chooseAction('profile')">Connection properties</button>
+  <button role="menuitem" onclick="chooseAction('outcomes')">Operation outcomes</button>
+  <button role="menuitem" onclick="chooseAction('disconnect')">Disconnect demo</button>
+</div>
+<main>
+  <div id="target-bar" hidden></div>
+  <div id="workspace-tabs" aria-label="Workspace tabs" hidden></div>
+  <div id="view"></div>
+</main>
+<footer class="app-status"><div id="status" role="status"></div><small>Offline demo</small></footer>
+<dialog id="connect" aria-labelledby="profile-title">
+  <form id="connection-form" autocomplete="off">
+    <header class="profile-heading">
+      <h2 id="profile-title">New connection</h2>
+      <button class="profile-close" type="button" data-profile-cancel aria-label="Close connection setup">×</button>
+    </header>
+    <div class="profile-body">
+      <div class="profile-content">
+        <label class="profile-name"><span>Profile name</span><input name="profile" value="Development" maxlength="64" required></label>
+        <nav class="profile-nav" aria-label="Connection settings">
+          <button type="button" data-page="endpoint" aria-controls="endpoint">Endpoint</button>
+          <button type="button" data-page="session" aria-controls="session">Session</button>
+          <button type="button" data-page="transport" aria-controls="transport">Transport</button>
+          <button type="button" data-page="catalog" aria-controls="catalog">Catalog</button>
+          <button type="button" data-page="limits" aria-controls="limits">Driver limits</button>
+        </nav>
+        <div class="profile-page">
+          <section id="endpoint" aria-label="Endpoint">
+            <label class="profile-field"><span>Engine</span>
+              <select id="db" name="engine"><option>PostgreSQL</option><option>MySQL</option><option>Microsoft SQL Server</option><option>SQLite</option><option>MongoDB</option><option>Redis</option></select>
+            </label>
+            <div class="profile-field" data-network>
+              <span id="address-type-label">Address entry</span>
+              <div class="address-switch" role="group" aria-labelledby="address-type-label">
+                <select name="mode" aria-label="Address entry" hidden><option>Fields</option><option>URL</option></select>
+                <button type="button" data-address-mode="Fields">Fields</button>
+                <button type="button" data-address-mode="URL">URL only</button>
+              </div>
+            </div>
+            <div class="endpoint-address" data-fields>
+              <label class="profile-field"><span>Host</span><input name="host" value="localhost" maxlength="253"></label>
+              <label class="port-field"><span>Port</span><input name="port" type="number" min="1" max="65535" value="5432"></label>
+            </div>
+            <label class="profile-field" data-file><span>Database file</span><input name="file" placeholder="/path/to/demo.db"></label>
+            <label class="profile-field" data-network><span>Sample user</span><input name="user" maxlength="128" placeholder="Optional"></label>
+            <label class="profile-field" data-network><span>Password handling</span>
+              <select name="retention"><option>Ask each time</option><option>This session</option><option>Until app quits</option><option>System keychain</option></select>
+            </label>
+            <label class="profile-field" data-sql><span>Database name</span><input name="database" placeholder="Optional" maxlength="128"></label>
+            <label class="profile-field profile-target" data-url><span>Connection URL</span>
+              <input name="url" placeholder="postgresql://localhost:5432/shop" maxlength="1024" aria-describedby="profile-url-hint">
+              <small id="profile-url-hint">Use a sample URL without credentials.</small>
+            </label>
+            <div class="profile-field profile-target" data-fields>
+              <span id="profile-target-label">Effective target</span><output id="profile-target" aria-labelledby="profile-target-label">—</output>
+            </div>
+          </section>
+          <section id="session" aria-label="Session" hidden>
+            <label class="profile-field"><span>Environment</span><select id="env" name="environment"><option>Local / Test</option><option>Production (read only)</option></select></label>
+            <label class="profile-field"><span>Console session</span><input value="Dedicated per console" readonly></label>
+          </section>
+          <section id="transport" aria-label="Transport" hidden>
+            <div data-network class="profile-field-stack">
+              <label class="profile-field"><span>Route</span><select name="route"><option>Direct</option><option>SSH gateway</option></select></label>
+              <label class="profile-field" data-ssh><span>Gateway hostname</span><input name="gateway" maxlength="253"></label>
+              <p class="field-note">Verify the database certificate and hostname.</p>
+            </div>
+            <p class="field-note" data-file>SQLite opens a local file.</p>
+          </section>
+          <section id="catalog" aria-label="Catalog" hidden>
+            <label class="profile-field"><span>Browse scope</span><select name="scope"><option>Default namespace</option><option>Selected namespace</option></select></label>
+            <label class="profile-field" data-scope><span>Namespace</span><input name="namespace" maxlength="128"></label>
+            <p class="field-note">Metadata loads when you expand the explorer.</p>
+          </section>
+          <section id="limits" aria-label="Driver limits" hidden>
+            <label class="profile-field"><span>Connect timeout</span>
+              <input name="timeout" type="number" value="10" min="1" max="60" required aria-describedby="timeout-hint">
+              <small id="timeout-hint">Seconds, from 1 to 60.</small>
+            </label>
+          </section>
+        </div>
+      </div>
+    </div>
+    <footer class="profile-footer">
+      <button type="button" id="test-profile">Check settings</button>
+      <p role="status" id="profile-feedback"></p>
+      <div class="profile-footer-actions">
+        <button type="button" class="push" data-profile-cancel>Cancel</button>
+        <button class="primary" id="profile-submit" type="submit">Open workspace</button>
+      </div>
+    </footer>
+  </form>
+</dialog>
+<dialog id="workbench-dialog" aria-labelledby="dialog-title"></dialog>
+<div id="object-menu" role="menu" aria-label="Object actions" hidden></div>
+<script src="connection.js" defer></script>
+<script src="relationships.js" defer></script>
+<script src="dialects.js" defer></script>
+<script src="native-data.js" defer></script>
+<script src="studio.js" defer></script>
+<script>let connected = false;
+let activeEnv = "Local / Test", activeDb = "PostgreSQL";
+const relationalFixtures = new Map();
+function sampleCustomers() {
+  return [["1", "Alex Tan", "alex@example.test"], ["2", "Sam Lee", "sam@example.test"]];
+}
+let rows = sampleCustomers(), preview = [], pending = null;const view=document.getElementById('view'),statusEl=document.getElementById('status');function msg(s){statusEl.textContent=s}function esc(x){return String(x).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}function show(s){
+  pending = null;
+  reviewedNative = null;
+  msg('');
+  if (!connected) return showWelcome();
+  if (typeof beforeWorkspaceView === 'function' && !beforeWorkspaceView(s)) return;
+
+  if (s === 'convert') return showConverter();
+  if (s === 'collection' && activeDb === 'MongoDB') {
+    view.innerHTML = '<h1>Create collection</h1><label>Collection name<input id="collection-name" maxlength="63"></label><button onclick="previewCollection()">Review creation</button><pre id="collection-preview"></pre>';
+    return;
+  }
+  if (!catalogs[activeDb] && s === 'data') return browseNative();
+  if (s === 'relationships' && catalogs[activeDb]) return showRelationships();
+  if (s === 'structure') return designer();
+  if (s === 'sql') return queryEditor();
+  if (s === 'database') return databaseEditor();
+  if (s === 'data') return browseCustomers();
+  if (s === "seed" && typeof showSeedWorkspace === "function") return showSeedWorkspace();
+}
+function openRow() {
+  if (activeEnv.startsWith("Production")) return msg("Blocked: production read only");
+  if (typeof openAddRow === "function") return openAddRow();
+  view.innerHTML = '<small>Customers / New row</small><h1>Add customer</h1><form id="row-form"><label>Name<input name="customer" maxlength="100" required></label><label>Email<input type="email" name="email" maxlength="254" required></label><button>Review row</button></form>';
+  document.getElementById("row-form").onsubmit = event => {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    pending = {name:data.get("customer").trim(),email:data.get("email").trim(),engine:activeDb};
+    if (!pending.name) return msg("Enter a customer name.");
+    view.innerHTML = '<small>Customers / Review</small><h1>Review row</h1><p>'+esc(activeDb)+' · '+esc(activeEnv)+'</p><table><tr><th>Name</th><th>Email</th></tr><tr><td>'+esc(pending.name)+'</td><td>'+esc(pending.email)+'</td></tr></table><button onclick="add()">Apply demo row</button> <button onclick="show(&quot;data&quot;)">Discard</button>';
+  };
+}
+function add() {
+  if (activeEnv.startsWith("Production")) return msg("Blocked: production read only");
+  if (!pending || pending.engine !== activeDb) return msg("Review the row first.");
+  if (rows.length >= 500) return msg("Demo row limit reached.");
+  rows.push([String(Math.max(0,...rows.map(r=>+r[0]))+1),pending.name,pending.email]);
+  pending = null;
+  show("data");
+}
+function browseCustomers() {
+  const customerRows = rows.map(row => '<tr data-record="' + esc(row[0]) + '">' + row.map(value => '<td>' + esc(value) + '</td>').join("") +
+    '<td><button type="button" data-record-menu aria-label="Row actions" aria-haspopup="menu" aria-expanded="false" onclick="openObjectMenu(this, null, this.closest(&quot;[data-record]&quot;).dataset.record)">⋯</button></td></tr>').join("");
+  view.innerHTML = `<section class="data-workspace" aria-label="Customers data">
+    <header class="data-toolbar"><h1>customers</h1>
+      ${activeEnv.startsWith("Production") ? '<span class="muted">Read only</span>' : '<button onclick="openRow()">+ Add row</button>'}
+      <small>${rows.length} sample rows</small></header>
+    <div class="data-scroll"><table><thead><tr><th>ID</th><th>Name</th><th>Email</th><th>Actions</th></tr></thead><tbody>${customerRows}</tbody></table></div></section>`;
+}
+function remove(id) {
+  if (activeEnv.startsWith("Production")) return msg("Blocked: production read only");
+  const row = rows.find(value => value[0] === String(id));
+  if (!row) return msg("Select a row to delete.");
+  pending = { action: "delete", row, profile: profileKey };
+  view.innerHTML = `<h1>Review row deletion</h1><p>${esc(connectionLabel)} · ${esc(activeDb)} · ${esc(activeEnv)}</p>
+    <p>Delete customer ${esc(row[0])} · ${esc(row[1])}</p>
+    <button onclick="confirmRowDelete()">Confirm demo delete</button> <button onclick="show('data')">Cancel</button>`;
+}
+function confirmRowDelete() {
+  if (activeEnv.startsWith("Production")) return msg("Blocked: production read only");
+  const plan = pending;
+  pending = null;
+  if (plan?.action !== "delete" || plan.profile !== profileKey) return msg("Review the row first.");
+  const index = rows.indexOf(plan.row);
+  if (index < 0) return msg("Row changed. Review again.");
+  rows.splice(index, 1);
+  show("data");
+  msg("Demo row deleted.");
+}
+function generate(){if(activeEnv.startsWith('Production'))return msg('Blocked: production seeding disabled');let n=Number(count.value);if(!Number.isInteger(n)||n<1||n>20)return msg('Enter 1–20 rows');let start=Math.max(0,...rows.map(r=>+r[0]))+1;preview=Array.from({length:n},(_,i)=>[String(start+i),'Test user '+(start+i),'user'+(start+i)+'@example.test']);document.getElementById('preview').innerHTML='<h3>Preview · customers</h3><pre>'+esc(JSON.stringify(preview,null,2))+'</pre>'+(scope.value==='Related tables'?'<p>Related plan illustration: customers → orders (customer_id references customer ID). Related writes not implemented.</p>':'<button onclick="apply()">Confirm demo insert</button>')}function apply(){if(activeEnv.startsWith('Production'))return msg('Blocked');if(preview.some(r=>rows.some(x=>x[0]===r[0])))return msg('Conflict: regenerate preview');if(rows.length+preview.length>500)return msg('Demo row limit reached');rows.push(...preview);preview=[];show('data');msg('Demo insert complete')}const catalogs = {
+  PostgreSQL: ["BIGINT", "UUID", "TIMESTAMPTZ", "TEXT", "INTEGER", "BOOLEAN", "JSONB", "VARCHAR(100)"],
+  MySQL: ["BIGINT", "VARCHAR(100)", "DATETIME", "INT", "TEXT", "JSON"],
+  "Microsoft SQL Server": ["BIGINT", "UNIQUEIDENTIFIER", "DATETIME2", "NVARCHAR(100)", "INT", "BIT"],
+  SQLite: ["INTEGER", "TEXT", "REAL", "BLOB", "NUMERIC"],
+};
+const designerDrafts = new Map();
+const queryDrafts = new Map();
+let profileKey = "";
+function designerKey() {
+  return profileKey || activeDb;
+}
+function designer() {
+  const types = catalogs[activeDb];
+  if (!types) return nativeObject();
+  const editing = typeof studio !== "undefined" && studio.schemaMode.get(profileKey) === "edit";
+  const key = designerKey() + (editing ? "/table" : "");
+  if (!designerDrafts.has(key)) {
+    const initialTypes = editing ? [types[0], types.find(type => /TEXT|CHAR/.test(type))] : [types[0], types[1], types[2]];
+    const names = editing ? ["id", "name", "email"] : ["id", "customer_id", "created_at"];
+    designerDrafts.set(key, {
+      name: editing ? "customers" : "orders",
+      columns: names.map((name, index) => [name, initialTypes[index] ?? initialTypes[1], index !== 0, index === 0]),
+    });
+  }
+  const draft = designerDrafts.get(key);
+  const columnRows = draft.columns.map(([name, type, nullable, primary], index) => `<tr>
+    <td class="ordinal">${index + 1}</td>
+    <td><input aria-label="Column ${index + 1} name" maxlength="63" value="${esc(name)}" oninput="editColumn(${index}, 0, this.value)"></td>
+    <td><input aria-label="Column ${index + 1} type" maxlength="40" list="engine-types" value="${esc(type)}" oninput="editColumn(${index}, 1, this.value)"></td>
+    <td><input aria-label="Column ${index + 1} nullable" type="checkbox" ${nullable && !primary ? "checked" : ""} ${primary ? "disabled" : ""} onchange="editColumn(${index}, 2, this.checked)"></td>
+    <td><input aria-label="Column ${index + 1} primary key" type="checkbox" ${primary ? "checked" : ""} onchange="editColumn(${index}, 3, this.checked)"></td>
+    <td><button type="button" aria-label="Remove column ${index + 1}" ${draft.columns.length === 1 ? "disabled" : ""} onclick="removeColumn(${index})">×</button></td>
+  </tr>`).join("");
+  view.innerHTML = `<section class="schema-panel"><h1>${editing ? "Table structure" : "New table"}</h1>
+    <label>Table name<input maxlength="63" value="${esc(draft.name)}" ${editing ? "readonly" : ""} oninput="schemaDraft().name=this.value;renderDDL()"></label>
+    <h2>Columns · ${esc(activeDb)}</h2>
+    <div class="column-scroll"><table><thead><tr><th>#</th><th>Column name</th><th>Data type</th><th>Nullable</th><th>Primary key</th><th>Remove</th></tr></thead><tbody>${columnRows}</tbody></table></div>
+    <datalist id="engine-types">${types.map(type => "<option>" + type + "</option>").join("")}</datalist>
+    <div class="bar"><button type="button" onclick="appendColumn()">+ Add column</button>
+    ${typeof reviewTable === "function" ? '<button id="review-table" class="primary" type="button" onclick="reviewTable(this)">Review structure</button>' : ""}</div>
+    <h2>${editing ? "Proposed definition" : "SQL preview"}</h2><pre id="preview-sql"></pre></section>`;
+  renderDDL();
+}
+
+function schemaDraft() {
+  const editing = typeof studio !== "undefined" && studio.schemaMode.get(profileKey) === "edit";
+  return designerDrafts.get(designerKey() + (editing ? "/table" : ""));
+}
+
+function appendColumn() {
+  const columns = schemaDraft().columns;
+  if (columns.length >= 64) return msg("Demo limit of 64 columns reached.");
+  let number = columns.length + 1;
+  while (columns.some(([name]) => name.toLowerCase() === "column_" + number)) number++;
+  columns.push(["column_" + number, catalogs[activeDb][0], true, false]);
+  designer();
+  view.querySelector?.('input[aria-label="Column ' + columns.length + ' name"]')?.focus();
+}
+
+function removeColumn(index) {
+  const columns = schemaDraft().columns;
+  if (columns.length <= 1) return;
+  columns.splice(index, 1);
+  designer();
+  view.querySelector?.('input[aria-label="Column ' + Math.min(index + 1, columns.length) + ' name"]')?.focus();
+}
+
+function editColumn(index, field, value) {
+  schemaDraft().columns[index][field] = value;
+  if (field === 3) {
+    designer();
+    view.querySelector?.('input[aria-label="Column ' + (index + 1) + ' primary key"]')?.focus();
+  } else renderDDL();
+}
+function identifier(name) {
+  if (!/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(name)) return null;
+  if (activeDb === "MySQL") return String.fromCharCode(96)+name+String.fromCharCode(96);
+  if (activeDb === "Microsoft SQL Server") return "["+name+"]";
+  return '"'+name+'"';
+}
+function renderDDL() {
+  const { name, columns } = schemaDraft();
+  const unique = new Set(columns.map(([column]) => column.toLowerCase()));
+  const valid = identifier(name) && columns.length && unique.size === columns.length &&
+    columns.every(([column, type]) => identifier(column) && catalogs[activeDb].includes(type.toUpperCase()));
+  const primary = columns.filter(column => column[3]).map(column => identifier(column[0]));
+  const definitions = columns.map(([column, type, nullable, key]) =>
+    "    " + identifier(column) + " " + type.toUpperCase() + (nullable && !key ? "" : " NOT NULL"));
+  if (primary.length) definitions.push("    PRIMARY KEY (" + primary.join(", ") + ")");
+  const preview = document.getElementById("preview-sql");
+  preview.textContent = valid ? "CREATE TABLE " + identifier(name) + " (\n" + definitions.join(",\n") + "\n);" :
+    "Check column names, duplicate names and supported types.";
+  if (typeof reviewTable === "function") document.getElementById("review-table").disabled = !valid;
+}
+function previewCollection() {
+  const name = document.getElementById("collection-name").value.trim();
+  const valid = identifier(name);
+  const details = valid ? "Create collection " + name : "Enter a valid sample collection name.";
+  document.getElementById("collection-preview").textContent = details;
+  if (valid && typeof reviewDemo === "function" && canReviewDemoWrite()) {
+    reviewDemo("Review collection creation", details, document.activeElement, "", name);
+  }
+}
+function databaseEditor() {
+  if (activeDb === "Redis") return msg("Redis logical databases are configured by the server.");
+  const file = activeDb === "SQLite";
+  view.innerHTML = '<small>Workspace / Create</small><h1>'+ (file?'New database file':'New database')+'</h1><label>'+ (file?'File name':'Database name') +'<input id="database-name" maxlength="63"></label><button onclick="previewDatabase()">Review creation</button><pre id="database-plan"></pre>';
+}
+function previewDatabase() {
+  const name = document.getElementById("database-name").value.trim();
+  let plan = "Enter a valid database name.";
+  if (activeDb === "SQLite" && /^[\w-]+\.db$/.test(name)) plan = "Create local SQLite file "+name;
+  else if (identifier(name) && activeDb === "MongoDB") plan = "Create "+name+" when the first collection is written.";
+  else if (identifier(name) && activeDb !== "SQLite") plan = "CREATE DATABASE "+identifier(name)+";";
+  document.getElementById("database-plan").textContent = plan;
+  if (plan !== "Enter a valid database name." && typeof reviewDemo === "function" && canReviewDemoWrite()) {
+    reviewDemo("Review database creation", plan, document.activeElement, "", name);
+  }
+}
+function lineNumbers(value) {
+  return value.split("\n").map((_, index) => index + 1).join("\n");
+}
+function refreshQueryGutter(editor) {
+  const gutter = document.getElementById("query-gutter");
+  gutter.textContent = lineNumbers(editor.value);
+  gutter.scrollTop = editor.scrollTop;
+}
+function queryEditor() {
+  document.getElementById("query-node").hidden = false;
+  if (typeof syncExplorerView === "function") syncExplorerView("sql");
+  const dialect = editorDialects[activeDb];
+  const draft = queryDrafts.get(profileKey) ?? dialect.text;
+  queryDrafts.set(profileKey, draft);
+  view.innerHTML = `<section class="query-workspace" aria-label="${esc(connectionLabel)} · ${esc(dialect.file)}">
+    <div class="query-toolbar"><button id="run-demo" class="run-button" type="button" title="Run sample query with Command or Ctrl + Enter" onclick="queueDemoQuery()">Run</button>
+    <button type="button" onclick="saveQuery()">Save file</button><button type="button" onclick="show('convert')">Convert query</button><span>${esc(dialect.label)}</span></div>
+    <div class="query-editor">
+      <pre class="query-gutter" aria-hidden="true" id="query-gutter">${lineNumbers(draft)}</pre>
+      <textarea id="query-text" aria-label="${esc(dialect.label)}" wrap="off" spellcheck="false" maxlength="16384"
+        oninput="queryDrafts.set(profileKey,this.value);refreshQueryGutter(this)"
+        onscroll="document.getElementById('query-gutter').scrollTop=this.scrollTop"
+        onkeydown="if((event.metaKey||event.ctrlKey)&&event.key==='Enter'){event.preventDefault();queueDemoQuery()}">${esc(draft)}</textarea>
+    </div>
+    <section class="results-pane" aria-labelledby="results-title">
+      <div class="results-heading"><h2 id="results-title">Results</h2><p id="query-result-status" role="status">Run a sample query</p></div>
+      <div id="query-grid" tabindex="0" aria-label="Scrollable query results" hidden></div>
+    </section>
+  </section>`;
+}
+function parseFixtureQuery(sql, count) {
+  const query = parsePortableSelect(sql, activeDb);
+  if (!query || query.object !== "customers") return null;
+  const fields = query.fields ?? ["id", "name", "email"];
+  if (fields.some(key => !["id", "name", "email"].includes(key))) return null;
+  return {fields, total: Math.min(count, query.limit ?? count)};
+}
+function visibleRows(scrollTop, height, total) {
+  const first = Math.max(0, Math.floor(scrollTop / 28) - 4);
+  return [first, Math.min(total, first + Math.ceil(height / 28) + 10)];
+}
+function runQuery(submitted) {
+  const input = document.getElementById("query-text");
+  const grid = document.getElementById("query-grid");
+  const status = document.getElementById("query-result-status");
+  const { value, start, end } = submitted ?? { value: input.value, start: input.selectionStart, end: input.selectionEnd };
+  const source = start < end ? value.slice(start, end) : value;
+  const relational = Boolean(catalogs[activeDb]);
+  const result = relational ? parseFixtureQuery(source, rows.length + 10000) : runNativeFixture(source);
+  grid.onscroll = null;
+  grid.replaceChildren();
+  grid.hidden = true;
+  if (!result || result.error) {
+    status.textContent = result?.error ?? (relational
+      ? "Use a simple SELECT from customers with this dialect's row limit. No SQL was sent."
+      : "Unsupported demo input. Use the sample read for this engine.");
+    return;
+  }
+  const {fields} = result;
+  const total = result.total ?? result.values.length;
+  status.textContent = total.toLocaleString() + " rows · local fixture";
+  grid.hidden = false;
+  grid.scrollTop = 0;
+  const fieldIndices = fields.map(key => ["id", "name", "email"].indexOf(key));
+  grid.innerHTML = '<table aria-label="Query result" aria-rowcount="'+(total+1)+'"><thead><tr aria-rowindex="1"><th>#</th>'+fields.map(key => '<th scope="col">'+esc(key)+'</th>').join("")+'</tr></thead><tbody></tbody></table>';
+  const body = grid.querySelector("tbody");
+  const spacer = n => n ? '<tr aria-hidden="true"><td colspan="'+(fields.length+1)+'" style="height:'+n*28+'px"></td></tr>' : "";
+  let renderedStart = -1;
+  let renderedEnd = -1;
+  let framePending = false;
+  function draw() {
+    framePending = false;
+    if (!body.isConnected) return;
+    const [start, end] = visibleRows(grid.scrollTop, grid.clientHeight, total);
+    if (start === renderedStart && end === renderedEnd) return;
+    renderedStart = start;
+    renderedEnd = end;
+
+    const html = [spacer(start)];
+    for (let i = start; i < end; i++) {
+      const fixture = i - rows.length + 1;
+      const row = rows[i] ?? ["S" + fixture, "Sample customer " + fixture, "sample" + fixture + "@example.test"];
+      const values = relational ? fieldIndices.map(index => row[index]) : result.values[i];
+      html.push('<tr aria-rowindex="'+(i+2)+'"><td>'+(i+1)+'</td>'+values.map(value => '<td>'+esc(value)+'</td>').join("")+'</tr>');
+    }
+    html.push(spacer(total-end));
+    body.innerHTML = html.join("");
+  }
+  grid.onscroll = () => {
+    if (framePending) return;
+    framePending = true;
+    requestAnimationFrame(draw);
+  };
+  draw();
+}
+function saveQuery() {
+  const text = document.getElementById("query-text").value;
+  const name = editorDialects[activeDb].file;
+  const nativeSave = window.webkit?.messageHandlers?.saveDraft;
+  if (nativeSave) {
+    nativeSave.postMessage({name, text});
+    return;
+  }
+  const link = document.createElement("a");
+  const url = URL.createObjectURL(new Blob([text], {type:"text/plain"}));
+  link.href = url;
+  link.download = name;
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+
+let connectionLabel = "";
+function showWelcome() {
+  view.innerHTML = '<div class="empty-workspace"><h1>Connect to a database</h1><p>Open an offline demo to browse data and run queries.</p><button class="primary" onclick="openProfile(\'new\')">New connection</button></div>';
+}
+function activateConnection(profile) {
+  connected = true;
+  pending = null;
+  preview = [];
+  reviewedNative = null;
+  connectionLabel = profile.profile;
+  profileKey = JSON.stringify([profile.demoId, profile.profile, profile.engine, profile.environment, profile.mode,
+    profile.host, profile.port, profile.url, profile.database, profile.file, profile.user]);
+  if (catalogs[activeDb]) {
+    if (!relationalFixtures.has(profileKey)) relationalFixtures.set(profileKey, sampleCustomers());
+    rows = relationalFixtures.get(profileKey);
+  }
+  document.getElementById("engine").textContent = profile.profile;
+  document.getElementById("empty-tree").hidden = true;
+  document.getElementById("connection-tree").hidden = false;
+  document.getElementById("activeEnvironment").textContent = profile.environment + " · demo";
+  document.getElementById("database-node").textContent = profile.database || (profile.engine === "SQLite" ? "main" :
+    profile.engine === "Microsoft SQL Server" ? "dbo" : profile.engine === "PostgreSQL" ? "public" :
+    profile.engine === "Redis" ? "DB 0" : profile.engine === "MongoDB" ? "sample" : "shop");
+  document.getElementById("browse-data").textContent = activeDb === "Redis" ? "Keys" : "Customers";
+  const queryNode = document.getElementById("query-node");
+  queryNode.textContent = editorDialects[activeDb].file;
+  queryNode.hidden = !queryDrafts.has(profileKey);
+  if (typeof workspaceConnected === "function") workspaceConnected(profile);
+  view.innerHTML = '<div class="empty-workspace"><h1>'+esc(profile.profile)+'</h1><p>Open the connection menu to create an object or start a query.</p><button onclick="openMenu()">Connection actions</button></div>';
+}
+function toggleTree() {
+  const children = document.getElementById("connection-children");
+  children.hidden = !children.hidden;
+  const toggle = document.getElementById("toggle-tree");
+  toggle.textContent = children.hidden ? "›" : "⌄";
+  toggle.setAttribute("aria-expanded", String(!children.hidden));
+  if (typeof selectExplorerNode === "function") {
+    const node = document.getElementById("engine");
+    node.setAttribute("aria-expanded", String(!children.hidden));
+    const state = studio.explorer.get(profileKey);
+    if (state) state.closed.engine = children.hidden;
+    selectExplorerNode(node, true);
+  }
+}
+let menuAnchor;
+function openMenu(event) {
+  if (event) event.preventDefault();
+  if (!connected) return;
+  if (typeof closeObjectMenu === "function") closeObjectMenu(false);
+  const menu = document.getElementById("connection-menu");
+  const anchor = document.getElementById("connection-actions");
+  if (event?.type === "click" && event.currentTarget === anchor && !menu.hidden) {
+    closeMenu(true);
+    return;
+  }
+  const origin = event?.type === "contextmenu" ? document.getElementById("engine") :
+    event?.currentTarget === anchor ? anchor :
+    (document.activeElement.closest?.("#connection-row") ? document.activeElement : anchor);
+  const bounds = origin.getBoundingClientRect();
+  const items = menu.querySelectorAll("button");
+  items[0].textContent = activeDb === "Redis" ? "New command file" : "New query file";
+  items[1].hidden = activeDb === "Redis" || activeEnv.startsWith("Production");
+  items[2].hidden = activeEnv.startsWith("Production");
+  items[1].textContent = activeDb === "SQLite" ? "Create database file" : "Create database";
+  items[2].textContent = activeDb === "Redis" ? "Create key" : activeDb === "MongoDB" ? "Create document" : "Create table";
+  items[3].hidden = !catalogs[activeDb] || activeEnv.startsWith("Production");
+  items[4].hidden = !catalogs[activeDb];
+  document.getElementById("collection-action").hidden = activeDb !== "MongoDB" || activeEnv.startsWith("Production");
+  menu.hidden = false;
+  menu.style.left = Math.max(0, Math.min(event?.type === "contextmenu" ? event.clientX : bounds.left, innerWidth - menu.offsetWidth - 6)) + "px";
+  menu.style.top = Math.max(0, Math.min(event?.type === "contextmenu" ? event.clientY : bounds.bottom, innerHeight - menu.offsetHeight - 6)) + "px";
+  menuAnchor = origin;
+  anchor.setAttribute("aria-expanded", "true");
+  if (typeof activateMenuItem === "function") activateMenuItem(menu, [...items].find(item => !item.hidden), true);
+}
+function closeMenu(restore) {
+  const menu = document.getElementById("connection-menu");
+  if (menu.hidden) return;
+  menu.hidden = true;
+  document.getElementById("connection-actions").setAttribute("aria-expanded", "false");
+  if (restore) menuAnchor?.focus();
+}
+function chooseAction(action) {
+  closeMenu(true);
+  if (action === "profile") openProfile();
+  else if (action === "outcomes" && typeof showOutcomeGuide === "function") showOutcomeGuide();
+  else if (action === "disconnect" && typeof disconnectDemo === "function") disconnectDemo();
+  else if (action === "structure" && catalogs[activeDb] && typeof openTableStructure === "function") openTableStructure("create");
+  else {
+    show(action);
+    view.querySelector("textarea, input, h1, #diagram-table-picker")?.focus();
+  }
+}
+if (document.addEventListener) {
+  document.addEventListener("click", event => {
+    if (!event.target.closest("#connection-menu, #connection-actions, .empty-workspace button")) closeMenu(false);
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && !document.getElementById("connection-menu").hidden) {
+      closeMenu(true);
+      event.preventDefault();
+      return;
+    }
+    if (event.target.closest("#connection-row") &&
+        (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10"))) {
+      event.preventDefault();
+      openMenu();
+    }
+  });
+}
+showWelcome()</script></body></html>

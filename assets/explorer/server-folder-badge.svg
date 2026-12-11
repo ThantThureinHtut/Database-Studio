@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" stroke-width=".875">
+  <defs>
+    <g id="badge-outline">
+      <rect x="7.5" y="8.5" width="7" height="2" rx=".5"/>
+      <rect x="7.5" y="12.5" width="7" height="2" rx=".5"/>
+    </g>
+  </defs>
+  <use href="#badge-outline" fill="none" stroke="currentColor" stroke-linejoin="round"/>
+  <path d="M12 9h1v1h-1zm0 4h1v1h-1z" fill="currentColor"/>
+</svg>

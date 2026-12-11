@@ -1,0 +1,68 @@
+name: Native checks
+
+"on":
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Audit the locked dependencies
+        run: |
+          rustup show
+          cargo install cargo-audit --locked --version 0.23.0 --root "$RUNNER_TEMP/rustsec"
+          PATH="$RUNNER_TEMP/rustsec/bin:$PATH" make audit
+  native:
+    name: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel, ubuntu-24.04, windows-2025]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install Linux build packages
+        if: runner.os == 'Linux'
+        run: sh packaging/linux/install-build-deps.sh
+      - name: Locate the Windows SDK shader compiler
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $fxc = Get-ChildItem -Path "$sdk\*\x64\fxc.exe" -File -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$fxc) { throw 'The Windows SDK x64 shader compiler is required.' }
+          "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+      - name: Load the pinned Rust toolchain
+        run: rustup show
+      - name: Install Rust checks
+        run: rustup component add rustfmt clippy
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Lint
+        run: cargo clippy --locked --release --all-targets -- -D warnings
+      - name: Test with isolated fixtures
+        run: cargo test --locked --release --quiet
+      - name: Build desktop executable
+        if: runner.os != 'macOS'
+        run: cargo build --locked --release
+      - name: Build and verify the local Mac bundle
+        if: runner.os == 'macOS'
+        run: |
+          make test-bundle
+          make app
+          codesign --verify --deep --strict target/macos/DataStudio.app

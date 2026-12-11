@@ -1,0 +1,41 @@
+name: Database security
+
+"on":
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nosql:
+    name: Redis and MongoDB read permissions and TLS
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: sh packaging/linux/install-build-deps.sh
+      - run: rustup show
+      - run: python3 tests/nosql-security/run.py
+  sql:
+    name: SQL read permissions and TLS
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: sh packaging/linux/install-build-deps.sh
+      - run: rustup show
+      - name: Verify SQLite retains its data after a denied write
+        shell: bash
+        run: |
+          test_name=desktop::live_catalog::sql_security_fixture::sqlite_production_keeps_fixture_unchanged_after_denied_writes
+          cargo test --locked --release --bin datastudio "$test_name" -- --exact --format pretty | tee "$RUNNER_TEMP/sqlite-security.log"
+          grep -Fx "test $test_name ... ok" "$RUNNER_TEMP/sqlite-security.log"
+      - run: bash tests/sql-security/run.sh

@@ -1,0 +1,52 @@
+# Engineering decisions and release evidence
+
+Reviewed 3 December 2026. This is the design baseline for the macOS client. Candidate libraries require a version-specific review before adoption. The workspace currently contains a browser demonstration.
+
+## Connection requirements by engine
+
+| Engine | Required connection policy | Evidence before enabling the feature |
+|---|---|---|
+| PostgreSQL | Verify the chain and hostname, equivalent to libpq verify-full. Use separate least-privilege roles. Pin transactions to one connection. | Wrong-host and unknown-CA connections fail. A restricted session cannot change fixture data through the console. [TLS](https://www.postgresql.org/docs/current/libpq-ssl.html) |
+| MySQL | Require the equivalent of VERIFY_IDENTITY. Inspect storage engine and DDL behavior before promising rollback. | Reject untrusted identity. Preview implicit-commit DDL separately from transactional row edits. [Connection options](https://dev.mysql.com/doc/refman/8.4/en/connection-options.html) · [Implicit commits](https://dev.mysql.com/doc/refman/8.4/en/implicit-commit.html) |
+| SQL Server | Request encryption with certificate and name validation. Map these requirements to the actual Rust driver. Select strict mode only for compatible deployments. | Test a trusted private CA, a wrong hostname, supported authentication modes, cancellation and transaction loss for each supported server version. [Microsoft encryption behavior](https://learn.microsoft.com/en-us/sql/connect/odbc/major-version-differences) |
+| SQLite | Existing read-only profiles use read-only file open flags without create. Display the resolved path and keep extension loading off. | Missing file stays missing. Attempted writes fail. Concurrent writers produce a bounded busy/error path. [SQLite open flags](https://www.sqlite.org/c3ref/open.html) |
+| MongoDB | Require verified TLS, use an explicit auth database, bound pool and selection timeout, disable automatic write retries in this execution model. Inspect topology before enabling multi-document atomic plans. | Verify effective driver options and run standalone and replica-set fixtures. A lost acknowledgement cannot cause app resubmission. [Rust driver options](https://www.mongodb.com/docs/drivers/rust/current/connect/connection-options/) |
+| Redis | Require verified TLS and a scoped ACL user. Use exact-key reads in Production. Enumerate only on explicit Local / Test searches, handling duplicate keys and empty batches until the cursor returns zero. Bound work per interaction. | Denied commands stay denied in the console. Browsing remains cancellable on large keyspaces. Show changes during scans as approximate. [SCAN semantics](https://redis.io/docs/latest/commands/scan/) · [ACL](https://redis.io/docs/latest/operate/oss_and_stack/management/security/acl/) |
+
+## Open-source choices
+
+- Evaluate SQLx once for PostgreSQL, MySQL and SQLite to reduce driver duplication. Runtime user SQL still needs policy, timeouts and server permissions. Compile-time checks of app-owned queries cannot validate a user's future queries. [SQLx upstream](https://github.com/transact-rs/sqlx)
+- Keep SQL Server behind its own adapter. Compare Tiberius and Microsoft's Rust implementation on the same Apple Silicon fixture. Record release support, authentication, verified TLS, streaming, cancellation, exact licensed components and minimum Rust version before choosing. An upstream organization name alone cannot settle that decision. [Tiberius](https://github.com/tiberius-rs/tiberius) · [Microsoft](https://github.com/microsoft/mssql-rs)
+- Use the system WebKit workbench. Check keyboard focus, VoiceOver row labels, large-value rendering and memory after tab close on macOS. [WebKit test procedure](native-ui.md#verification)
+- DBeaver provides a useful precedent for visible transaction state. In DataStudio, local staged edits, a transaction awaiting commit and an unknown outcome each need distinct labels. A local discard action may only discard local edits. [DBeaver transaction modes](https://github.com/dbeaver/dbeaver/wiki/Auto-and-Manual-Commit-Modes)
+
+## Desktop workflow
+
+Use one resizable explorer on the left, an editor or object view in the center, and results below a query. Keep the environment, database and read/write state beside the active tab. A new connection form starts with engine, host or file, database and user. Put CA selection and timeouts under Advanced. Provide separate Test connection and Save actions. Show a specific recovery hint for a failed test without echoing a connection string.
+
+Use visible verb labels for frequent actions. Run selection becomes Cancel query while running. Command–Return uses the same policy path as the button. In a grid, Add row stages a draft, Review changes opens a target-and-count summary, and Apply executes the reviewed plan. Place Delete table in the object's action menu. Focus Cancel in destructive dialogs and return focus to the invoking control on close. Display validation beside the field and preserve edits after a conflict. Collections open a document editor and Redis keys open a type-specific view.
+
+Follow macOS system appearance, including live switching. Give editor tokens semantic light and dark colors. Reserve strong accent for the current primary action. Pair warning colors with icons and text. Target WCAG 2.2 AA contrast for web controls and use the same measurable contrast and focus criteria as a native design baseline. Test keyboard-only navigation, visible focus, screen-reader names, enlarged text and Increase Contrast in both appearances. [Apple appearance guidance](https://developer.apple.com/design/human-interface-guidelines/dark-mode) · [WCAG 2.2](https://www.w3.org/TR/WCAG22/)
+
+Preference is an empirical question. Test with beginners and experienced developers separately. Ask each to connect to a fixture, find a table, add a typed column, cancel a query and explain a pending edit before saving. Record unassisted completion, wrong-target actions, time and where labels caused hesitation. Treat any accidental destructive action as a redesign trigger. No user preference study has been run here.
+
+## Editor syntax dependencies
+
+The existing GPUI Kit 0.12.0 dependency uses its SQL feature for SQL and JSON coloring. The lockfile adds Tree-sitter 0.26.13, Tree-sitter JSON 0.24.8, Tree-sitter Sequel 0.3.13, Tree-sitter Language 0.1.9 and Streaming Iterator 0.1.9. The parsers are compiled locally from crates.io sources under MIT terms. Streaming Iterator offers MIT or Apache-2.0. The macOS bundle includes these notices and the Tree-sitter Unicode notice. The feature only colors the editor and leaves the query policy and data paths with the existing offline fixture code. [GPUI Editor](https://gpui-kit.com/component/editor/) · [Tree-sitter runtime](https://docs.rs/crate/tree-sitter/0.26.13) · [Locked checksums](../Cargo.lock)
+
+## SQLite live read boundary
+
+Live SQLite browsing and selected reads use the same bundled SQLite 3.54.1 already linked by SQLx. DataStudio declares the existing `libsqlite3-sys` 0.40.0 binding directly for native statement authorization, limits, the progress handler, and inspection of the bytes after the prepared statement. The binding is MIT licensed and lists Rust 1.88 as its minimum. Its bundled SQLite source is public domain. The locked package checksum and enabled build are unchanged. [Locked binding](../Cargo.lock) · [SQLite copyright](https://www.sqlite.org/copyright.html) · [SQLite authorization](https://www.sqlite.org/c3ref/set_authorizer.html)
+
+Each operation opens a separate read-only handle for the selected file. Unix file identity checks protect against reopening a replacement file. The manual query accepts one selected `SELECT` or a read-only `WITH` expression, without parameters or virtual tables. SQLite rejects unauthorized actions and functions at preparation. A progress callback, short lock wait, and result size limits bound work. Structure and Data belong to the same read snapshot. There is no live read result history in this first slice. [SQLite open flags](https://www.sqlite.org/c3ref/open.html) · [SQLite progress callback](https://www.sqlite.org/c3ref/progress_handler.html)
+
+## Supply chain and release gates
+
+1. Before adding a dependency record the exact version/revision, upstream owner, registry checksum, enabled features, SPDX license and bundled native licenses, minimum Rust/macOS versions, advisory lookup date and reviewer. Review new build scripts, procedural macros, unsafe/native code and transitive additions. Prefer removing an unused feature to accepting its dependency tree.
+2. Commit the application lockfile, pin the toolchain and CI actions by immutable revision, build with locked dependencies. Use unprivileged ephemeral CI without production credentials. Untrusted PR jobs receive no signing keys. Restrict network after fetching verified dependencies. Inspect dependency changes even when scanning succeeds. [RustSec](https://rustsec.org/) · [NIST SSDF](https://csrc.nist.gov/pubs/sp/800/218/final)
+3. For each release run format, Clippy, unit and isolated integration suites, lockfile advisory and license checks. Record advisory database freshness, investigate findings and block unresolved applicable vulnerabilities. Generate a component inventory (SBOM), artifact digest and build provenance linked to the reviewed revision. Sign and notarize the Mac artifact in a protected job. Verify the distributed artifact on a clean Mac. [SLSA provenance](https://slsa.dev/spec/v1.2/provenance)
+4. Security reviews permissions, provider egress, dependency diffs and redaction. QA independently checks supported engine/version pairs, disconnected commits, stale plans, cancellation and performance evidence. Publish supported configurations and open limitations. On a reported vulnerability, identify affected builds, disable the feature or withdraw the artifact, patch, repeat gates and publish replacement instructions. Application rollback cannot reverse a committed database operation.
+
+## First implementation milestone
+
+Build one native window and a read-only SQLite explorer against a synthetic local file. Ship no network driver or provider SDK in that milestone. Prove read-only open, missing-file handling, bounded browsing, view cancellation and keyboard access through the real UI. Use the results to settle the adapter contract before adding PostgreSQL. Remaining engines follow the existing roadmap.

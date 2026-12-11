@@ -1,0 +1,29 @@
+# Native release gates
+
+DataStudio ships by platform and architecture. A passing build qualifies that artifact for testing. A supported release also needs native install and use, security review, and a package the operating system trusts.
+
+## Build and check
+
+| Target | Build checks | Required native evidence |
+| --- | --- | --- |
+| Apple Silicon Mac, macOS 15+ | `make check`, `make test-bundle`, `make app`. Check the executable with `xcrun lipo -archs`. | Clean install and launch, Metal rendering, Retina scaling, VoiceOver, trusted TLS and SQLite review. |
+| Intel Mac, macOS 15+ | `rustup target add x86_64-apple-darwin`, then `make app-intel` on a Mac with Xcode. The separate bundle is `target/macos/x86_64/DataStudio.app`. | The same checks on physical Intel hardware, including the minimum supported OS. |
+| Linux x64 | On Ubuntu 24.04 run `sh packaging/linux/install-build-deps.sh`, `make check`, and `cargo build --locked --release`. Check ELF architecture, glibc and libraries on the clean target. | Wayland and X11, Vulkan rendering, install/upgrade/uninstall, clipboard, file dialogs and AT-SPI. |
+| Windows x64 | Use the MSVC Rust toolchain, Visual Studio C++ tools, Windows SDK with x64 FXC, and CMake. Run format, Clippy, tests and `cargo build --locked --release` on Windows. | Windows 11 on native x64 hardware, signed installer, DirectX, scaling, Narrator, file dialogs and safe workspace operations. SQLite needs stable Windows file identity before release. |
+
+The [native CI workflow](../.github/workflows/native-check.yml) runs the corresponding build checks on pull requests, pushes to main, version tags starting with `v`, and manual runs when the project is hosted on GitHub. Require the native, dependency audit and database security checks on the release revision. [Database security checks](database-security-tests.md) The workflow uses synthetic fixtures, read-only repository access, and no signing or production credentials. [GitHub runner platforms](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
+
+## Approve a package
+
+1. Use the pinned toolchain and lockfile. Run `make check`, the platform’s package checks, and `make audit`. Review dependency advisories and verify the packaged architecture and minimum OS.
+2. Exercise read-only production policy against isolated fixtures. Verify credentials and TLS, blocked writes, changed file or session identity, cancellation, and safe handling of uncertain outcomes. Use the same UI entry points as users. [Data integrity tests](data-integrity.md#release-evidence)
+3. Confirm clean install, upgrade and uninstall. Use Developer ID Application signing, hardened runtime, a trusted timestamp, and notarization on macOS. Windows needs a trusted, timestamped installer signature. Linux needs a package with declared library requirements and signed repository metadata or a signed artifact digest. [Apple notarization](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution) · [Windows signing](https://learn.microsoft.com/en-us/windows/uwp/packaging/sign-app-package-using-signtool)
+4. Record the exact package hash and the successful checks. Have security and QA reviewers approve that artifact. Publish support only for the tested OS, architecture and capabilities.
+
+The local Mac packages use development signatures. For a distribution candidate, run `make verify-macos-release APP=/path/to/DataStudio.app ARCH=arm64 TEAM=YOURTEAMID` using the actual Apple Team ID. Use `ARCH=x86_64` for the separate Intel package. The check verifies the architecture, signature, team, signing timestamp, hardened runtime, notarization ticket and Gatekeeper assessment. Packaging tests confirm that a local ad-hoc app fails the distribution check.
+
+## Measure performance
+
+Use the same build type, hardware, database fixture, selected columns, order and row limit for each comparison. Separate database execution from time to the first visible row. Record median and p95 for startup, query display, scrolling and cancellation. Record idle and peak memory, process CPU, GPU work and download and installed size separately. Keep default settings visible in a second pass. Avoid claims about an app or platform without matched measurements. [Resource budgets](architecture.md#resource-budgets-and-measurement)
+
+To time page construction after fetching, run `cargo test --locked --release --bin datastudio time_snapshot_page_construction -- --ignored --nocapture`. This compares 30 paired batches on an in-memory, 1 MiB result. Record the CPU and build mode alongside the timings.

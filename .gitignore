@@ -1,0 +1,19 @@
+/target/
+.DS_Store
+
+# Keep local credentials, TLS keys and database copies out of commits.
+.env
+.env.*
+!.env.example
+*.key
+*.p12
+*.pfx
+*.pem
+*.sqlite
+*.sqlite3
+*.db
+*-journal
+*-shm
+*-wal
+*.rdb
+__pycache__/
