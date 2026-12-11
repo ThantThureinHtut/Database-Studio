@@ -12,14 +12,16 @@
 
 ## Download
 
-**0.1.0 Preview 1** is available for the following desktop platforms. [Release notes and SHA-256 checksums](https://github.com/ThantThureinHtut/Database-Studio/releases/tag/v0.1.0-preview.1)
+**0.1.0 Preview 1**
 
-| Platform | Package | Getting started |
+| Platform | Download | How to open |
 | --- | --- | --- |
-| macOS 15+, Apple Silicon | [Download ZIP](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-candidate-macos-arm64-51433bc717cc.zip) | Extract the archive and move DataStudio to Applications. |
-| macOS 15+, Intel | [Download ZIP](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-candidate-macos-x86_64-51433bc717cc.zip) | Use this build if **About This Mac** lists an Intel processor. |
-| Windows x64 | [Download ZIP](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-candidate-windows-x64-51433bc717cc.zip) | Extract the entire archive, then open the executable. |
-| Ubuntu 24.04 x64 | [Download DEB](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-candidate-ubuntu-amd64-51433bc717cc.deb) | Open the downloaded package in App Center to install it. |
+| macOS 15+, Apple Silicon (M-series) | [Download .dmg](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-preview.1-macos-arm64.dmg) | Open the disk image and drag DataStudio to Applications. |
+| macOS 15+, Intel | [Download .dmg](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-preview.1-macos-x86_64.dmg) | Check **About This Mac** for an Intel processor, then drag the app to Applications. |
+| Windows 11 x64 | [Download .exe](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-preview.1-windows-x64.exe) | Run the portable executable directly. |
+| Ubuntu 24.04 x64 | [Download .deb](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-candidate-ubuntu-amd64-51433bc717cc.deb) | Open the package in App Center to install it. |
+
+[Release notes and ZIP archives](https://github.com/ThantThureinHtut/Database-Studio/releases/tag/v0.1.0-preview.1) · [DMG and EXE checksums](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/SHA256SUMS-native) · [DEB and ZIP checksums](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/SHA256SUMS)
 
 These preview builds are intended for evaluation with sample data. The Mac builds are locally signed and lack Apple notarization. The Windows and Ubuntu packages lack a publisher signature.
 
