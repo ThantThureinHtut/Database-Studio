@@ -394,10 +394,15 @@ impl ProfileDraft {
             && !self.session.local_read_only
             && !self.ssh
             && !self.url_mode
-            && matches!(
-                self.engine,
-                Engine::Sqlite | Engine::Postgres | Engine::Mysql | Engine::SqlServer
-            )
+            && self.supports_live_creation()
+    }
+
+    pub fn supports_live_creation(&self) -> bool {
+        match self.engine {
+            Engine::Sqlite => cfg!(unix),
+            Engine::Postgres | Engine::Mysql | Engine::SqlServer => true,
+            Engine::Mongo | Engine::Redis => false,
+        }
     }
 
     pub fn is_read_only(&self) -> bool {

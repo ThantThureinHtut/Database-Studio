@@ -178,14 +178,10 @@ async fn sqlite(
 }
 
 async fn verify_sqlite_path(path: &Path, identity: FileIdentity) -> Result<(), WriteIssue> {
-    let metadata = tokio::fs::metadata(path)
+    identity
+        .verify_path(path)
         .await
-        .map_err(|_| WriteIssue::ChangedFile)?;
-    if FileIdentity::from_metadata(&metadata) == Some(identity) {
-        Ok(())
-    } else {
-        Err(WriteIssue::ChangedFile)
-    }
+        .map_err(|_| WriteIssue::ChangedFile)
 }
 
 async fn verify_open_sqlite(
@@ -496,7 +492,7 @@ fn tds_rejection(error: &TdsError) -> WriteIssue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::desktop::profile::{Environment, Field};
+    use crate::desktop::profile::Field;
 
     #[test]
     fn rejects_system_scopes_and_unsupported_mysql_variants() {
@@ -522,6 +518,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn live_sqlite_create_requires_approval_and_reports_real_catalog_identity() {
+        use crate::desktop::profile::Environment;
         let path = std::env::temp_dir().join(format!(
             "datastudio-approved-create-{}-{}.sqlite",
             std::process::id(),
@@ -576,7 +573,7 @@ mod tests {
         }
         let _cleanup = Cleanup(path);
 
-        let identity = FileIdentity::from_metadata(&std::fs::metadata(&_cleanup.0).unwrap());
+        let identity = runtime.block_on(FileIdentity::read(&_cleanup.0)).unwrap();
         let object = runtime
             .block_on(apply(&draft, &auth, &plan, identity))
             .unwrap();

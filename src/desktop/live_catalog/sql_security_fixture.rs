@@ -31,7 +31,7 @@ fn reject_production_create(
     ));
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn sqlite_production_keeps_fixture_unchanged_after_denied_writes() {
     use sqlx::{ConnectOptions, Connection};
@@ -103,6 +103,31 @@ fn sqlite_production_keeps_fixture_unchanged_after_denied_writes() {
             [vec![Some("7".into())]]
         );
         assert_eq!(fs::read(&path).unwrap(), before);
+        #[cfg(windows)]
+        {
+            // A replacement containing identical bytes must still have a different
+            // identity. Both SQLx and the raw read path must reject it.
+            let original = fixture.0.join("original.sqlite");
+            fs::rename(&path, &original).unwrap();
+            fs::copy(&original, &path).unwrap();
+            let mut replaced = relational::connect_sqlite(&draft, true).await.unwrap();
+            assert_eq!(
+                identity.verify_sqlx(&mut replaced).await,
+                Err(Issue::FileChanged)
+            );
+            replaced.close().await.unwrap();
+            assert!(matches!(
+                select().finish().await,
+                Err(ReadIssue::ChangedFile)
+            ));
+            let mut local = draft.clone();
+            local.session.environment = Environment::Local;
+            reject_production_create(
+                &local,
+                Arc::new(Credentials::new(String::new(), String::new())),
+                Some(identity),
+            );
+        }
     });
 }
 

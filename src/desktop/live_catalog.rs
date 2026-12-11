@@ -504,7 +504,7 @@ mod tests {
                     .finish(),
             )
         };
-        if cfg!(not(unix)) {
+        if cfg!(not(any(unix, windows))) {
             assert_eq!(probe(draft.clone()), Err(Issue::UnverifiedFile));
             assert_eq!(
                 runtime.block_on(discover(&draft, &auth)).err(),

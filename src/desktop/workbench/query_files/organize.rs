@@ -939,11 +939,14 @@ fn transfer_error(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
     use super::{
-        ConnectionFolder, DiskQuery, Engine, MovePlacement, QueryItemSource, QueryRelocation,
-        move_destination, relocate_on_disk,
+        ConnectionFolder, DiskQuery, Engine, MovePlacement, QueryRelocation, relocate_on_disk,
     };
-    use std::{fs, io, path::Path};
+    use super::{QueryItemSource, move_destination};
+    use std::path::Path;
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    use std::{fs, io};
 
     #[test]
     fn dropping_only_accepts_folders_inside_the_connection_outside_the_moved_subtree() {

@@ -846,9 +846,10 @@ impl Workbench {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    use super::QueryPath;
     use super::{
-        Engine, MAX_FILE_BYTES, QueryPath, QueryReadError, read_query_file, read_reload_file,
-        write_sql_copy,
+        Engine, MAX_FILE_BYTES, QueryReadError, read_query_file, read_reload_file, write_sql_copy,
     };
     use std::{
         fs, io,

@@ -139,18 +139,37 @@ pub(super) async fn open_sqlite_file(
     options.connect().await.map_err(sqlite_issue)
 }
 
-pub(super) async fn sqlite(draft: &ProfileDraft) -> Result<Catalog, Issue> {
+pub(super) async fn verified_sqlite_reader(
+    draft: &ProfileDraft,
+) -> Result<(SqliteConnection, super::sqlite_read::FileIdentity), Issue> {
     use super::sqlite_read::FileIdentity;
-
     let path = Path::new(draft.value(Field::File));
     if !path.is_absolute() {
         return Err(Issue::InvalidFile);
     }
-    let before = tokio::fs::metadata(path)
+    let identity = FileIdentity::read(path)
         .await
-        .map_err(|_| Issue::InvalidFile)?;
-    let identity = FileIdentity::from_metadata(&before).ok_or(Issue::UnverifiedFile)?;
-    let mut connection = connect_sqlite(draft, true).await?;
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                Issue::Permission
+            } else {
+                Issue::InvalidFile
+            }
+        })?
+        .ok_or(Issue::UnverifiedFile)?;
+    let connection = connect_sqlite(draft, true).await?;
+    #[cfg(windows)]
+    let connection = {
+        let mut connection = connection;
+        identity.verify_sqlx(&mut connection).await?;
+        connection
+    };
+    Ok((connection, identity))
+}
+
+pub(super) async fn sqlite(draft: &ProfileDraft) -> Result<Catalog, Issue> {
+    let path = Path::new(draft.value(Field::File));
+    let (mut connection, identity) = verified_sqlite_reader(draft).await?;
     let rows = sqlx::query_as::<_, MetadataRow>(
         "SELECT 'main', type, substr(name, 1, 1025)
          FROM main.sqlite_schema
@@ -160,12 +179,7 @@ pub(super) async fn sqlite(draft: &ProfileDraft) -> Result<Catalog, Issue> {
     .fetch_all(&mut connection)
     .await
     .map_err(sql_issue)?;
-    let after = tokio::fs::metadata(path)
-        .await
-        .map_err(|_| Issue::FileChanged)?;
-    if FileIdentity::from_metadata(&after) != Some(identity) {
-        return Err(Issue::FileChanged);
-    }
+    identity.verify_path(path).await?;
     let mut catalog = Catalog {
         sqlite_identity: Some(identity),
         ..Catalog::default()

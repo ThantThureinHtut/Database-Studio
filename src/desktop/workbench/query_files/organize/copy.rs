@@ -138,19 +138,13 @@ struct CopyStage {
 impl CopyStage {
     fn create(parent: &Path) -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
         for _ in 0..32 {
             let path = parent.join(format!(
                 ".datastudio-copy-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
-            match builder.create(&path) {
+            match crate::desktop::storage::private_dir(&path) {
                 Ok(()) => {
                     return Ok(Self {
                         identity: QueryPath::read(path.clone(), true)?,

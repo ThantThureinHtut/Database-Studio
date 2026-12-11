@@ -1,3 +1,6 @@
+#[cfg(windows)]
+mod windows_identity;
+
 use super::{
     JOBS, Kind, MAX_OBJECTS,
     completion::{ColumnList, SchemaColumn, usable_name},
@@ -12,7 +15,7 @@ use std::{
     cell::Cell,
     collections::HashSet,
     ffi::{CStr, CString, c_char, c_int, c_void},
-    fs::{self, Metadata},
+    io,
     path::Path,
     ptr::{self, NonNull},
     sync::{
@@ -31,28 +34,62 @@ const PROGRESS_STEPS: c_int = 1024;
 const MAX_PROGRESS_CALLBACKS: u32 = 20_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FileIdentity(u64, u64);
+pub struct FileIdentity(u64, u128);
 
 impl FileIdentity {
-    pub fn from_metadata(metadata: &Metadata) -> Option<Self> {
+    fn at_path(path: &Path) -> io::Result<Option<Self>> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            metadata
+            let metadata = std::fs::metadata(path)?;
+            Ok(metadata
                 .is_file()
-                .then(|| Self(metadata.dev(), metadata.ino()))
+                .then(|| Self(metadata.dev(), metadata.ino().into())))
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            // The portable metadata API has no stable file identifier.
-            let _ = metadata;
-            None
+            windows_identity::at_path(path)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            std::fs::metadata(path)?;
+            Ok(None)
+        }
+    }
+
+    pub(super) async fn read(path: &Path) -> io::Result<Option<Self>> {
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || Self::at_path(&path)).await?
+    }
+
+    pub(super) async fn verify_path(self, path: &Path) -> Result<(), super::Issue> {
+        if Self::read(path).await.ok().flatten() == Some(self) {
+            Ok(())
+        } else {
+            Err(super::Issue::FileChanged)
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) async fn verify_sqlx(
+        self,
+        db: &mut sqlx::SqliteConnection,
+    ) -> Result<(), super::Issue> {
+        let mut handle = db
+            .lock_handle()
+            .await
+            .map_err(|_| super::Issue::Unavailable)?;
+        // The SQLx worker cannot access the live SQLite connection while locked.
+        if unsafe { windows_identity::from_sqlite(handle.as_raw_handle()) } == Some(self) {
+            Ok(())
+        } else {
+            Err(super::Issue::FileChanged)
         }
     }
 
     fn check(self, path: &Path) -> Result<(), ReadIssue> {
-        match fs::metadata(path) {
-            Ok(metadata) if Self::from_metadata(&metadata) == Some(self) => Ok(()),
+        match Self::at_path(path) {
+            Ok(Some(actual)) if actual == self => Ok(()),
             Ok(_) => Err(ReadIssue::ChangedFile),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 Err(ReadIssue::ChangedFile)
@@ -224,20 +261,31 @@ impl Connection {
 
     fn check_identity(&self, path: &Path, identity: FileIdentity) -> Result<(), ReadIssue> {
         identity.check(path)?;
-        let mut moved = 0;
-        // On the standard Unix VFS, compare the real handle with its on-disk path.
-        let code = unsafe {
-            sqlite::sqlite3_file_control(
-                self.raw.as_ptr(),
-                c"main".as_ptr(),
-                sqlite::SQLITE_FCNTL_HAS_MOVED,
-                ptr::from_mut(&mut moved).cast(),
-            )
-        };
-        match code {
-            sqlite::SQLITE_OK if moved != 0 => Err(ReadIssue::ChangedFile),
-            sqlite::SQLITE_NOTFOUND => Ok(()),
-            _ => self.check_code(code),
+        #[cfg(windows)]
+        {
+            // This Connection owns the live SQLite handle for the entire call.
+            if unsafe { windows_identity::from_sqlite(self.raw) } == Some(identity) {
+                return Ok(());
+            }
+            Err(ReadIssue::ChangedFile)
+        }
+        #[cfg(not(windows))]
+        {
+            let mut moved = 0;
+            // On the standard Unix VFS, compare the real handle with its on-disk path.
+            let code = unsafe {
+                sqlite::sqlite3_file_control(
+                    self.raw.as_ptr(),
+                    c"main".as_ptr(),
+                    sqlite::SQLITE_FCNTL_HAS_MOVED,
+                    ptr::from_mut(&mut moved).cast(),
+                )
+            };
+            match code {
+                sqlite::SQLITE_OK if moved != 0 => Err(ReadIssue::ChangedFile),
+                sqlite::SQLITE_NOTFOUND => Ok(()),
+                _ => self.check_code(code),
+            }
         }
     }
 
@@ -689,22 +737,21 @@ impl Statement<'_> {
         }
         // SQLite may return a null pointer for an empty BLOB. Render that as
         // X'' and keep it distinct from an empty string or a SQL NULL.
-        let bytes = unsafe {
-            let bytes = sqlite::sqlite3_column_blob(raw, index);
-            if bytes.is_null() {
-                &[]
-            } else {
-                std::slice::from_raw_parts(bytes.cast::<u8>(), length)
-            }
-        };
-        let mut result = String::with_capacity(display_len);
-        result.push_str("X'");
-        for &byte in bytes {
-            result.push(HEX[usize::from(byte >> 4)] as char);
-            result.push(HEX[usize::from(byte & 15)] as char);
+        if length == 0 {
+            return Some("X''".to_owned());
         }
-        result.push('\'');
-        Some(result)
+        let data = unsafe { sqlite::sqlite3_column_blob(raw, index) };
+        if data.is_null() {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), length) };
+        let mut display = vec![b'\''; display_len];
+        display[0] = b'X';
+        for (digits, &byte) in display[2..display_len - 1].chunks_exact_mut(2).zip(bytes) {
+            digits[0] = HEX[usize::from(byte >> 4)];
+            digits[1] = HEX[usize::from(byte & 15)];
+        }
+        Some(String::from_utf8(display).expect("hex digits and quotes are ASCII"))
     }
 }
 
@@ -908,7 +955,9 @@ mod tests {
         }
 
         fn identity(&self) -> FileIdentity {
-            FileIdentity::from_metadata(&fs::metadata(self.filename()).unwrap()).unwrap()
+            FileIdentity::at_path(Path::new(&self.filename()))
+                .unwrap()
+                .unwrap()
         }
 
         fn draft(&self) -> ProfileDraft {
@@ -1078,6 +1127,52 @@ mod tests {
         assert_eq!(statement.blob(0, 7).as_deref(), Some("X'00FF'"));
         assert_eq!(statement.blob(1, 2), None);
         assert_eq!(statement.blob(1, 3).as_deref(), Some("X''"));
+    }
+
+    #[test]
+    fn sqlite_blob_display_matches_sqlite_hex_for_every_byte() {
+        let digits: String = (u8::MIN..=u8::MAX)
+            .map(|byte| format!("{byte:02X}"))
+            .collect();
+        let fixture = Fixture::create(&format!(
+            "CREATE TABLE payloads(data BLOB); INSERT INTO payloads VALUES (X'{digits}')"
+        ));
+        let db = fixture.open(Arc::default());
+        let result = db
+            .query("SELECT data, hex(data) FROM main.payloads")
+            .unwrap();
+        let row = &result.rows[0];
+        assert_eq!(row[1].as_deref(), Some(digits.as_str()));
+        assert_eq!(row[0], Some(format!("X'{digits}'")));
+    }
+
+    #[test]
+    #[ignore = "manual release timing of a bounded SQLite BLOB page"]
+    fn time_sqlite_blob_page() {
+        let fixture = Fixture::create(
+            "CREATE TABLE payloads(data BLOB);
+             INSERT INTO payloads VALUES (zeroblob(600000)), (zeroblob(600000));",
+        );
+        let db = fixture.open(Arc::default());
+        let mut times = Vec::new();
+        for sample in 0..35 {
+            let start = std::time::Instant::now();
+            let result = db.query("SELECT data FROM main.payloads").unwrap();
+            let elapsed = start.elapsed();
+            assert!(result.limited);
+            assert_eq!(result.rows.len(), 1);
+            assert_eq!(result.rows[0][0].as_ref().unwrap().len(), 1_200_003);
+            std::hint::black_box(result);
+            if sample >= 5 {
+                times.push(elapsed);
+            }
+        }
+        times.sort_unstable();
+        println!(
+            "SQLite BLOB page, 30 warm reads. Median {:?}, p95 {:?}.",
+            (times[14] + times[15]) / 2,
+            times[28]
+        );
     }
 
     #[test]

@@ -3,7 +3,7 @@ use super::{
     runtime,
 };
 use sqlx::Connection;
-use std::{io, path::Path, time::Duration};
+use std::{path::Path, time::Duration};
 use tokio::task::JoinHandle;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -75,30 +75,14 @@ async fn test_connection(draft: &ProfileDraft, auth: &Credentials) -> Result<(),
 }
 
 async fn sqlite(draft: &ProfileDraft) -> Result<(), Issue> {
-    use super::{Field, sqlite_read::FileIdentity};
+    use super::Field;
 
     let path = Path::new(draft.value(Field::File));
-    if !path.is_absolute() {
-        return Err(Issue::InvalidFile);
-    }
-    let before = tokio::fs::metadata(path)
-        .await
-        .map_err(|error| match error.kind() {
-            io::ErrorKind::PermissionDenied => Issue::Permission,
-            _ => Issue::InvalidFile,
-        })?;
-    let identity = FileIdentity::from_metadata(&before).ok_or(Issue::UnverifiedFile)?;
-    let mut connection = relational::connect_sqlite(draft, true).await?;
+    let (mut connection, identity) = relational::verified_sqlite_reader(draft).await?;
     sqlx::query("SELECT 1 FROM main.sqlite_schema LIMIT 1")
         .fetch_optional(&mut connection)
         .await
         .map_err(relational::sqlite_issue)?;
-    connection.close().await.map_err(relational::sqlite_issue)?;
-    let after = tokio::fs::metadata(path)
-        .await
-        .map_err(|_| Issue::FileChanged)?;
-    if FileIdentity::from_metadata(&after) != Some(identity) {
-        return Err(Issue::FileChanged);
-    }
-    Ok(())
+    identity.verify_path(path).await?;
+    connection.close().await.map_err(relational::sqlite_issue)
 }

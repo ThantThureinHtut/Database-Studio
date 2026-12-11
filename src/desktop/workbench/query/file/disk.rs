@@ -231,9 +231,6 @@ impl QueryPath {
     }
 
     fn matches_save(&self, old: &DiskQuery) -> bool {
-        if !self.stamp.same_item(QueryPathStamp::read(&old.metadata)) || self.is_folder() {
-            return false;
-        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -241,7 +238,7 @@ impl QueryPath {
                 return false;
             }
         }
-        true
+        !self.is_folder() && self.stamp.same_item(QueryPathStamp::read(&old.metadata))
     }
 
     pub fn track_copy_contents(mut self, max_entries: usize) -> io::Result<Self> {
@@ -332,7 +329,7 @@ impl QueryPath {
         Ok(metadata)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_vendor = "apple", target_os = "linux")))]
     pub fn relocate(self, destination: &Path, open_files: &[DiskQuery]) -> io::Result<()> {
         Self::relocate_batch(&[(self, destination)], open_files).1
     }

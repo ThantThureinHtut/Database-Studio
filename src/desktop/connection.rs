@@ -788,7 +788,7 @@ impl ConnectionEditor {
                     cx,
                 ),
             ));
-            if !production && super::demo::relational(self.draft.engine) {
+            if !production && self.draft.supports_live_creation() {
                 fields = fields.child(Self::row(
                     "Access for this connection",
                     Self::toggle(

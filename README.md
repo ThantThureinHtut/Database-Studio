@@ -17,3 +17,7 @@ Start with the project rules and the row for your task. Each row links to the co
 Run `make check` for formatting, Clippy, and Rust tests. Use `make test-bundle` for Mac packaging and `make test-preview` for the optional WebKit/browser preview. [Verification guide](docs/project-guide.md#verify-a-change)
 
 The app includes local SQL completion, query conversion, and synthetic data previews. These features use zero model tokens. [Seed Studio and provider plans](docs/seeding.md)
+
+## License
+
+DataStudio's original code is available under the [MIT License](LICENSE). You may use it in personal and commercial projects. Keep the copyright and license notice when redistributing it. Bundled fonts, icons, database marks and dependencies retain their own licenses and trademark terms. [Database marks](assets/database-logos/NOTICE.md)

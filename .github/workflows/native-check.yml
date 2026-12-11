@@ -26,11 +26,24 @@ jobs:
   native:
     name: ${{ matrix.runner }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15, macos-15-intel, ubuntu-24.04, windows-2025]
+        include:
+          - runner: macos-15
+            platform: macos-arm64
+            input: target/macos/DataStudio.app
+          - runner: macos-15-intel
+            platform: macos-x86_64
+            input: target/macos/DataStudio.app
+          - runner: ubuntu-24.04
+            platform: ubuntu-amd64
+            input: target/release/datastudio
+          - runner: windows-2025
+            platform: windows-x64
+            python: python
+            input: target/release/datastudio.exe
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -66,3 +79,48 @@ jobs:
           make test-bundle
           make app
           codesign --verify --deep --strict target/macos/DataStudio.app
+      - name: Test candidate package rules
+        shell: bash
+        run: ${{ matrix.python || 'python3' }} tests/desktop-candidate.py
+      - name: Package and verify the QA candidate
+        shell: bash
+        run: ${{ matrix.python || 'python3' }} packaging/desktop/candidate.py "${{ matrix.platform }}" "${{ matrix.input }}" target/qa-package
+      - name: Check Windows runtime DLL imports
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $llvm = Join-Path $env:ProgramFiles "LLVM/bin/llvm-readobj.exe"
+          $imports = & $llvm --coff-imports target/release/datastudio.exe
+          if ($LASTEXITCODE) { throw "Could not inspect the Windows executable" }
+          $dlls = @($imports | ForEach-Object {
+            if ($_ -match '^\s*Name: ([^\s]+\.dll)$') { $Matches[1] }
+          } | Sort-Object -Unique)
+          if (!$dlls.Count) { throw "Expected Windows runtime imports" }
+          $dlls | Set-Content -Encoding utf8 target/qa-package/windows-imports.txt
+          foreach ($dll in $dlls) {
+            if ($dll -match '^(api|ext)-ms-win-') { continue }
+            if (!(Test-Path -LiteralPath (Join-Path ([Environment]::SystemDirectory) $dll))) {
+              throw "The portable package requires a runtime DLL outside Windows System32: $dll"
+            }
+          }
+      - name: Open the freshly extracted Mac or Windows candidate
+        if: runner.os != 'Linux'
+        shell: bash
+        run: ${{ matrix.python || 'python3' }} tests/desktop-startup.py target/qa-package
+      - name: Install, open, and remove the Ubuntu candidate
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y ./target/qa-package/*.deb xvfb xauth xdotool mesa-vulkan-drivers dbus-daemon
+          test -x /usr/bin/datastudio-candidate
+          python3 -c 'import hashlib, json; from pathlib import Path; assert hashlib.sha256(Path("/usr/bin/datastudio-candidate").read_bytes()).hexdigest() == json.loads(Path("target/qa-package/candidate.json").read_text())["executable_sha256"]'
+          dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" python3 tests/desktop-startup.py target/qa-package
+          sudo apt-get remove -y datastudio-candidate
+          test ! -e /usr/bin/datastudio-candidate
+      - name: Upload the native QA candidate and its checksums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DataStudio-candidate-${{ matrix.platform }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: target/qa-package/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
