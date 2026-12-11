@@ -278,7 +278,8 @@ mod tests {
         let root = workspace.query_dir().unwrap();
         let folder = root.join("Reports");
         let file = workspace.path().join("outside.sql");
-        let unusual = root.join("one\ntwo.sql");
+        // U+0085 is a control character permitted in filenames on Windows and Unix.
+        let unusual = root.join("one\u{85}two.sql");
         fs::create_dir(&folder).unwrap();
         fs::write(&file, "SELECT 1").unwrap();
         fs::write(&unusual, "").unwrap();
@@ -298,7 +299,7 @@ mod tests {
         );
         assert_eq!(
             list.lines().collect::<Vec<_>>(),
-            ["Reports/", file.to_str().unwrap(), r#""one\ntwo.sql""#]
+            ["Reports/", file.to_str().unwrap(), r#""one\u{85}two.sql""#]
         );
         assert!(targets[0].external_parent.is_none());
         assert!(targets[1].external_parent.is_some());
