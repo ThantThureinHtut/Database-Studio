@@ -66,6 +66,9 @@ jobs:
           retention-days: 14
           compression-level: 0
   publish:
+    concurrency:
+      group: datastudio-public-release
+      queue: max
     if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
     needs: [version, assemble]
     runs-on: ubuntu-24.04
