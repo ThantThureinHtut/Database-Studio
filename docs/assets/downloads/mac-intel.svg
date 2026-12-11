@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="160" height="38" viewBox="0 0 160 38" role="img" aria-label="Download Mac · Intel ZIP">
+  <rect x="0.5" y="0.5" width="159" height="37" rx="7" fill="#163d55" stroke="#48738a"/>
+  <path d="M17 10v11m-4-4 4 4 4-4m-11 7v3h14v-3" fill="none" stroke="#b3e6ff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="34" y="24" font-family="system-ui, sans-serif" font-size="14" font-weight="600" fill="white">Mac · Intel</text>
+  <text x="151" y="23" text-anchor="end" font-family="system-ui, sans-serif" font-size="10" fill="#b3e6ff">ZIP</text>
+</svg>
