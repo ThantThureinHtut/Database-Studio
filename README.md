@@ -1,30 +1,52 @@
-# DataStudio — open-source desktop database client
+<p align="center"><img src="packaging/macos/DataStudio.svg" width="72" height="72" alt=""></p>
 
-DataStudio is a native database workbench for PostgreSQL, MySQL, Microsoft SQL Server, SQLite, MongoDB and Redis. Browse a schema, run a selected SQL query, or inspect a document or key from one desktop app built with Rust and GPUI.
+<h1 align="center">DataStudio</h1>
 
-## Download DataStudio 0.1.0 Preview 1
+<p align="center">An open-source desktop database client for PostgreSQL, MySQL, SQL Server, SQLite, MongoDB and Redis.</p>
 
-[![Download DataStudio for Windows x64 (ZIP)](docs/assets/downloads/windows.svg)](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-candidate-windows-x64-51433bc717cc.zip)
-[![Download DataStudio for Mac · Apple Silicon (ZIP)](docs/assets/downloads/mac-arm.svg)](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-candidate-macos-arm64-51433bc717cc.zip)
-[![Download DataStudio for Mac · Intel (ZIP)](docs/assets/downloads/mac-intel.svg)](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-candidate-macos-x86_64-51433bc717cc.zip)
-[![Download DataStudio for Ubuntu x64 (DEB)](docs/assets/downloads/ubuntu.svg)](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-candidate-ubuntu-amd64-51433bc717cc.deb)
+<p align="center"><a href="#download">Download</a> · <a href="#get-started">Quick start</a> · <a href="docs/native-ui.md">User guide</a> · <a href="CONTRIBUTING.md">Contribute</a></p>
 
-On a Mac, open **Apple menu → About This Mac**. Choose **Apple Silicon** if you see an Apple M-series chip, or **Intel** if you see an Intel processor. Both builds require macOS 15 or later. On Windows x64, extract the ZIP before launching the executable. On Ubuntu 24.04 x64, install the downloaded DEB with App Center.
+![DataStudio on macOS showing a selected SQL query and three sample customer rows in Database Output](docs/assets/screenshots/results.png)
 
-These are preview builds for evaluation with sample data. The Mac apps use local signatures and have no Apple notarization. The Windows and Ubuntu packages have no publisher signature. Compare your download with the SHA-256 checksum on the release page. [Release notes and checksums](https://github.com/ThantThureinHtut/Database-Studio/releases/tag/v0.1.0-preview.1) · [All releases](https://github.com/ThantThureinHtut/Database-Studio/releases)
+## Download
+
+**0.1.0 Preview 1** is available for the following desktop platforms. [Release notes and SHA-256 checksums](https://github.com/ThantThureinHtut/Database-Studio/releases/tag/v0.1.0-preview.1)
+
+| Platform | Package | Getting started |
+| --- | --- | --- |
+| macOS 15+, Apple Silicon | [Download ZIP](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-candidate-macos-arm64-51433bc717cc.zip) | Extract the archive and move DataStudio to Applications. |
+| macOS 15+, Intel | [Download ZIP](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-candidate-macos-x86_64-51433bc717cc.zip) | Use this build if **About This Mac** lists an Intel processor. |
+| Windows x64 | [Download ZIP](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-candidate-windows-x64-51433bc717cc.zip) | Extract the entire archive, then open the executable. |
+| Ubuntu 24.04 x64 | [Download DEB](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-candidate-ubuntu-amd64-51433bc717cc.deb) | Open the downloaded package in App Center to install it. |
+
+These preview builds are intended for evaluation with sample data. The Mac builds are locally signed and lack Apple notarization. The Windows and Ubuntu packages lack a publisher signature.
 
 ## Get started
 
-1. **Try the sample workspace.** Choose **Try sample data** on the welcome screen. Expand a connection in Explorer, open a table, and switch between its data and structure. The sample workspace works offline.
+1. **Try the sample workspace.** Choose **Try sample data** on the welcome screen, then **Open demo workspace**. Expand a connection in Explorer, open a table, and switch between its data and structure. The sample workspace works offline.
 2. **Open your own test database.** Choose **Open a SQLite file** to inspect an existing file. For a server, choose **Connect to a database**, select the engine, and enter its host, port and login. Use **Test Connection**, then **Connect**. For a private certificate authority, select its public CA certificate.
 3. **Run your first read.** Open a table under **Database Objects** to see its columns. Open a query file, enter a supported query using that table’s name, highlight the statement, and click **Run**. Read the rows or error in **Database Output**.
 4. **Work with the results.** Use **Find in this page** to locate a value or export the loaded results to CSV. Spreadsheet formula protection is enabled by default.
 
-For example, if your SQLite test database has a table named `customers`, highlight and run this query to preview ten rows.
+To reproduce the screenshots, open a PostgreSQL connection in **Demo** mode. In its query editor, highlight this statement and click **Run**. The sample table contains three customers.
 
 ```sql
-SELECT * FROM main.customers LIMIT 10;
+SELECT id, name, email
+FROM customers
+LIMIT 10;
 ```
+
+### Connection settings
+
+Choose **Demo** and then **Open demo workspace** to explore the PostgreSQL sample locally.
+
+![PostgreSQL connection settings for the Sample store demo workspace](docs/assets/screenshots/connection.png)
+
+### SQL editor
+
+The editor and Explorer share the same connection. The selected statement reads the ID, name and email from the sample table.
+
+![Highlighted SELECT statement in query.sql beside the customers table in Explorer](docs/assets/screenshots/sql-editor.png)
 
 ## Features by database
 
@@ -57,9 +79,9 @@ SELECT * FROM main.customers LIMIT 10;
 
 See the [desktop user guide](docs/native-ui.md) for more workflows and the [full shortcut reference](docs/native-ui.md#keyboard-shortcuts) for additional commands.
 
-## Build and contribute
+## Contributing
 
-Use the Rust toolchain pinned in this repository. On macOS 15 or later with full Xcode installed, run `make run` to build and launch the app. Run `make check` for formatting, Clippy and Rust tests. [Platform build requirements](docs/native-release.md) · [Project guide](docs/project-guide.md) · [Contribution rules](AGENTS.md)
+Bug reports, documentation corrections, accessibility improvements and code changes are welcome. The [contributor guide](CONTRIBUTING.md) explains how to build DataStudio, reproduce a problem with sample data, and submit a pull request.
 
 ## License
 
