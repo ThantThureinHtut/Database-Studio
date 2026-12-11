@@ -27,6 +27,8 @@ To package a local Mac build, run `python3 packaging/desktop/candidate.py macos-
 
 The public Preview 1 Mac disk images wrap the corresponding verified Mac apps with an Applications shortcut. The direct Windows `.exe` is the portable binary from the verified Windows ZIP. The ZIP includes its license and third-party notices. Ubuntu uses the verified `.deb` directly. The release provides separate SHA-256 lists for the DMG and EXE files and for the original DEB and ZIP packages. [Preview 1 downloads](https://github.com/ThantThureinHtut/Database-Studio/releases/tag/v0.1.0-preview.1)
 
+The Linux x86-64 AppImage contains the same executable and license notices as the verified Preview 1 DEB. It uses the host’s glibc, display libraries and Vulkan driver. The [AppImage workflow](../.github/workflows/linux-appimage.yml) pins the input digests, checks the executable inside the image, and opens a fresh workspace on Fedora. The release publishes `SHA256SUMS-AppImage` for the AppImage download.
+
 ## Approve a package
 
 1. Use the pinned toolchain and lockfile. Run `make check`, the platform’s package checks, and `make audit`. Review dependency advisories and verify the packaged architecture and minimum OS.

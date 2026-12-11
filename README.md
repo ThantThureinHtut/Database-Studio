@@ -20,10 +20,22 @@
 | macOS 15+, Intel | [Download .dmg](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-preview.1-macos-x86_64.dmg) | Check **About This Mac** for an Intel processor, then drag the app to Applications. |
 | Windows 11 x64 | [Download .exe](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-preview.1-windows-x64.exe) | Run the portable executable directly. |
 | Ubuntu 24.04 x64 | [Download .deb](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-candidate-ubuntu-amd64-51433bc717cc.deb) | Open the package in App Center to install it. |
+| Other compatible Linux distros, x86-64 | [Download .AppImage](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-preview.1-linux-x86_64.AppImage) | Mark the file executable, then open it. |
 
-[Release notes and ZIP archives](https://github.com/ThantThureinHtut/Database-Studio/releases/tag/v0.1.0-preview.1) · [DMG and EXE checksums](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/SHA256SUMS-native) · [DEB and ZIP checksums](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/SHA256SUMS)
+[Release notes and ZIP archives](https://github.com/ThantThureinHtut/Database-Studio/releases/tag/v0.1.0-preview.1) · [DMG and EXE checksums](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/SHA256SUMS-native) · [AppImage checksum](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/SHA256SUMS-AppImage) · [DEB and ZIP checksums](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/SHA256SUMS)
 
-These preview builds are intended for evaluation with sample data. The Mac builds are locally signed and lack Apple notarization. The Windows and Ubuntu packages lack a publisher signature.
+These preview builds are intended for evaluation with sample data. The Mac builds are locally signed and lack Apple notarization. The Windows and Linux downloads lack a publisher signature.
+
+### Run the Linux AppImage
+
+The AppImage uses your system’s desktop graphics libraries and Vulkan driver. It requires glibc 2.39 or later. Run these commands in the folder containing the download.
+
+```bash
+chmod +x DataStudio-0.1.0-preview.1-linux-x86_64.AppImage
+./DataStudio-0.1.0-preview.1-linux-x86_64.AppImage
+```
+
+If FUSE is unavailable, add `--appimage-extract-and-run` to the second command. [AppImage launch guide](https://docs.appimage.org/user-guide/run-appimages.html)
 
 ## Why choose DataStudio?
 
