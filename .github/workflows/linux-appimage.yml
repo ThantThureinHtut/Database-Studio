@@ -48,7 +48,7 @@ jobs:
           sha256sum "$IMAGE" > SHA256SUMS-AppImage
       - name: Check the Fedora desktop startup
         run: |
-          docker run --rm --platform linux/amd64 -e IMAGE \
+          docker run --rm -i --platform linux/amd64 -e IMAGE \
             -v "$PWD/target/appimage:/packages:ro" \
             fedora@sha256:f01112b9a1f1d0504ad962d9adfa401425033f8ab067e0a821904ebdde5b8ca5 bash -se <<'FEDORA'
           dnf -qy install mesa-vulkan-drivers vulkan-loader openssl-libs libX11 libxcb libxkbcommon libxkbcommon-x11 libXrandr libXcursor libXi libXinerama fontconfig dejavu-sans-fonts dbus-daemon xorg-x11-server-Xvfb xwininfo
