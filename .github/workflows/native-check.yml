@@ -8,7 +8,7 @@ name: Native checks
   workflow_call:
     inputs:
       build_release:
-        description: Build and test the six release downloads on their native runners
+        description: Build and test the seven release downloads on their native runners
         type: boolean
         default: false
 
@@ -56,6 +56,14 @@ jobs:
       - name: Install Linux build packages
         if: runner.os == 'Linux'
         run: sh packaging/linux/install-build-deps.sh
+      - name: Prepare the Mac Metal compiler
+        if: runner.os == 'macOS'
+        run: |
+          if ! xcrun -sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun --kill-cache
+            xcrun -sdk macosx metal --version
+          fi
       - name: Locate the Windows SDK shader compiler
         if: runner.os == 'Windows'
         shell: pwsh
@@ -81,6 +89,12 @@ jobs:
       - name: Build and verify the local Mac bundle
         if: runner.os == 'macOS'
         run: |
+          features="$(cargo tree --locked -e features -i gpui-pre-apple)"
+          if grep -q runtime_shaders <<< "$features"; then
+            echo "Mac builds must compile the GPUI shaders at build time."
+            exit 1
+          fi
+          cargo test --locked --release --features ui-bench --bin datastudio reports_nearest_rank_median_and_p95
           make test-bundle
           make app
           codesign --verify --deep --strict target/macos/DataStudio.app

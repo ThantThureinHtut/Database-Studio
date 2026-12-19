@@ -1,7 +1,7 @@
 use super::super::{
     Credentials, Kind, Object,
     relational::{connect_mysql, connect_postgres},
-    server_select::{Literal, SelectPlan},
+    server_select::{Literal, SelectPlan, preview},
 };
 use super::{
     MAX_COLUMNS, MAX_RESULT_BYTES, MAX_ROWS, ReadColumn, ReadIssue, ReadResults, StructureColumn,
@@ -18,21 +18,24 @@ const BINARY_BYTES: usize = 1_024;
 
 enum Request {
     Query(SelectPlan),
+    Preview(preview::Plan),
     Table(Object),
 }
 
 impl Request {
-    fn target(&self) -> (Option<&str>, &str) {
+    fn target(&self) -> Result<(Option<&str>, &str), ReadIssue> {
         match self {
-            Self::Query(plan) => (plan.schema.as_deref(), &plan.table),
-            Self::Table(object) => (Some(&object.namespace), &object.name),
+            // Preview has its own multi-source path, including literal-only seeds.
+            Self::Preview(_) => Err(ReadIssue::InvalidQuery),
+            Self::Query(plan) => Ok((plan.schema.as_deref(), &plan.table)),
+            Self::Table(object) => Ok((Some(&object.namespace), &object.name)),
         }
     }
 
     fn plan(&self) -> Option<&SelectPlan> {
         match self {
             Self::Query(plan) => Some(plan),
-            Self::Table(_) => None,
+            Self::Preview(_) | Self::Table(_) => None,
         }
     }
 
@@ -111,6 +114,14 @@ pub(super) async fn query(
     plan: SelectPlan,
 ) -> Result<ReadResults, ReadIssue> {
     inspect(draft, auth, Request::Query(plan)).await?.data
+}
+
+pub(super) async fn preview(
+    draft: &ProfileDraft,
+    auth: &Credentials,
+    plan: preview::Plan,
+) -> Result<ReadResults, ReadIssue> {
+    inspect(draft, auth, Request::Preview(plan)).await?.data
 }
 
 pub(super) async fn table(
@@ -204,6 +215,46 @@ fn postgres_kind(namespace: &str, data_type: &str) -> ValueKind {
     }
 }
 
+async fn pg_checked(
+    read: &mut PgConnection,
+    search_path: &[String],
+    schema: Option<&str>,
+    name: &str,
+    require_read: bool,
+) -> Result<(Relation, Vec<Column>), ReadIssue> {
+    let path = schema.map_or_else(|| search_path.to_vec(), |scope| vec![scope.to_owned()]);
+    let (oid, relation) = pg_relation(read, &path, name).await?;
+
+    if require_read && !relation.readable {
+        return Err(ReadIssue::UnsupportedObject);
+    }
+
+    if relation.readable {
+        // Acquire a read lock before revalidating the relation. ONLY keeps
+        // inherited and foreign children outside the admitted table.
+        let lock = format!(
+            "LOCK TABLE ONLY {} IN ACCESS SHARE MODE",
+            relation.qualified(Engine::Postgres)
+        );
+        match sqlx::query(AssertSqlSafe(lock)).execute(&mut *read).await {
+            Ok(_) => {
+                let (locked_oid, locked) =
+                    pg_relation(read, std::slice::from_ref(&relation.schema), &relation.name)
+                        .await?;
+                if locked_oid != oid || !locked.readable {
+                    return Err(ReadIssue::MissingObject);
+                }
+            }
+            Err(error) => return Err(db_issue(error)),
+        }
+    }
+
+    let mut columns = pg_columns(read, oid).await?;
+    check_columns(&mut columns)?;
+
+    Ok((relation, columns))
+}
+
 async fn postgres(
     draft: &ProfileDraft,
     auth: &Credentials,
@@ -238,48 +289,44 @@ async fn postgres(
             .await
             .map_err(db_issue)?;
     }
-    let (schema, name) = request.target();
-    let path = schema.map_or(search_path, |scope| vec![scope.to_owned()]);
-    let (oid, relation) = pg_relation(&mut read, &path, name).await?;
-    request.check_kind(relation.kind)?;
-    if request.plan().is_some() && !relation.readable {
-        return Err(ReadIssue::UnsupportedObject);
-    }
-
-    let data_ready = if relation.readable {
-        // Acquire a read lock before revalidating the relation. ONLY keeps
-        // inherited and foreign children outside the admitted table.
-        let lock = format!(
-            "LOCK TABLE ONLY {} IN ACCESS SHARE MODE",
-            relation.qualified(Engine::Postgres)
-        );
-        match sqlx::query(AssertSqlSafe(lock)).execute(&mut *read).await {
-            Ok(_) => {
-                let (locked_oid, locked) = pg_relation(
-                    &mut read,
-                    std::slice::from_ref(&relation.schema),
-                    &relation.name,
-                )
-                .await?;
-                if locked_oid != oid || !locked.readable {
-                    return Err(ReadIssue::MissingObject);
-                }
-                true
-            }
-            Err(error) => return Err(db_issue(error)),
+    if let Request::Preview(plan) = request {
+        let mut tables = vec![];
+        for (i, src) in plan.sources.iter().enumerate() {
+            let (relation, columns) = pg_checked(
+                &mut read,
+                &search_path,
+                src.schema.as_deref(),
+                &src.name,
+                true,
+            )
+            .await?;
+            tables.push(preview_table(Engine::Postgres, i, &relation, columns));
         }
-    } else {
-        false
-    };
-
-    let mut columns = pg_columns(&mut read, oid).await?;
-    check_columns(&mut columns)?;
-    let selected = if data_ready {
+        let q = plan.build(Engine::Postgres, &tables, false, "")?;
+        let data = pg_fetch(&mut read, ReadShape::preview(q)).await;
+        return Ok(TableRead {
+            ddl: None,
+            columns: vec![],
+            data,
+        });
+    }
+    let (schema, name) = request.target()?;
+    let (relation, columns) = pg_checked(
+        &mut read,
+        &search_path,
+        schema,
+        name,
+        request.plan().is_some(),
+    )
+    .await?;
+    request.check_kind(relation.kind)?;
+    let selected = if relation.readable {
         pg_data(&mut read, &relation, &columns, request.plan()).await
     } else {
         Err(ReadIssue::UnsupportedObject)
     };
     Ok(TableRead {
+        ddl: None,
         data: selected,
         columns: columns.into_iter().map(|column| column.structure).collect(),
     })
@@ -394,6 +441,44 @@ fn mysql_kind(data_type: &str) -> ValueKind {
     }
 }
 
+async fn mysql_checked(
+    read: &mut MySqlConnection,
+    database: &str,
+    mode: u64,
+    schema: Option<&str>,
+    name: &str,
+    require_read: bool,
+) -> Result<(Relation, Vec<Column>), ReadIssue> {
+    if schema.is_some_and(|candidate| !mysql_case_equal(candidate, database, mode)) {
+        return Err(ReadIssue::UnsupportedObject);
+    }
+    let relation = mysql_relation(read, database, name, mode).await?;
+
+    if require_read && !relation.readable {
+        return Err(ReadIssue::UnsupportedObject);
+    }
+    if relation.readable {
+        // Opening this known base table without evaluating data acquires its
+        // transaction metadata lock. Verify the catalog again before reading.
+        let probe = format!(
+            "SELECT 1 FROM {} WHERE FALSE LIMIT 0",
+            relation.qualified(Engine::Mysql)
+        );
+        sqlx::query(AssertSqlSafe(probe))
+            .execute(&mut *read)
+            .await
+            .map_err(db_issue)?;
+        let locked = mysql_relation(read, &relation.schema, &relation.name, mode).await?;
+        if !locked.readable || locked.schema != relation.schema || locked.name != relation.name {
+            return Err(ReadIssue::MissingObject);
+        }
+    }
+    let mut columns = mysql_columns(read, &relation).await?;
+    check_columns(&mut columns)?;
+
+    Ok((relation, columns))
+}
+
 async fn mysql(
     draft: &ProfileDraft,
     auth: &Credentials,
@@ -431,39 +516,46 @@ async fn mysql(
     {
         return Err(ReadIssue::UnsupportedObject);
     }
-    let (schema, name) = request.target();
-    if schema.is_some_and(|candidate| !mysql_case_equal(candidate, &database, mode)) {
-        return Err(ReadIssue::UnsupportedObject);
-    }
-    let relation = mysql_relation(&mut read, &database, name, mode).await?;
-    request.check_kind(relation.kind)?;
-    if request.plan().is_some() && !relation.readable {
-        return Err(ReadIssue::UnsupportedObject);
-    }
-    if relation.readable {
-        // Opening this known base table without evaluating data acquires its
-        // transaction metadata lock. Verify the catalog again before reading.
-        let probe = format!(
-            "SELECT 1 FROM {} WHERE FALSE LIMIT 0",
-            relation.qualified(Engine::Mysql)
-        );
-        sqlx::query(AssertSqlSafe(probe))
-            .execute(&mut *read)
-            .await
-            .map_err(db_issue)?;
-        let locked = mysql_relation(&mut read, &relation.schema, &relation.name, mode).await?;
-        if !locked.readable || locked.schema != relation.schema || locked.name != relation.name {
-            return Err(ReadIssue::MissingObject);
+    if let Request::Preview(plan) = request {
+        let mut tables = vec![];
+        for (i, src) in plan.sources.iter().enumerate() {
+            let (relation, columns) = mysql_checked(
+                &mut read,
+                &database,
+                mode,
+                src.schema.as_deref(),
+                &src.name,
+                true,
+            )
+            .await?;
+            tables.push(preview_table(Engine::Mysql, i, &relation, columns));
         }
+        let q = plan.build(Engine::Mysql, &tables, true, "")?;
+        let data = mysql_fetch(&mut read, ReadShape::preview(q)).await;
+        return Ok(TableRead {
+            ddl: None,
+            columns: vec![],
+            data,
+        });
     }
-    let mut columns = mysql_columns(&mut read, &relation).await?;
-    check_columns(&mut columns)?;
+    let (schema, name) = request.target()?;
+    let (relation, columns) = mysql_checked(
+        &mut read,
+        &database,
+        mode,
+        schema,
+        name,
+        request.plan().is_some(),
+    )
+    .await?;
+    request.check_kind(relation.kind)?;
     let selected = if relation.readable {
         mysql_data(&mut read, &relation, &columns, request.plan()).await
     } else {
         Err(ReadIssue::UnsupportedObject)
     };
     Ok(TableRead {
+        ddl: None,
         data: selected,
         columns: columns.into_iter().map(|column| column.structure).collect(),
     })
@@ -580,15 +672,82 @@ fn check_columns(columns: &mut [Column]) -> Result<(), ReadIssue> {
     Ok(())
 }
 
+fn display(engine: Engine, kind: ValueKind, name: &str) -> String {
+    match (engine, kind) {
+        (Engine::Postgres, ValueKind::Binary) => {
+            format!(
+                "pg_catalog.encode(pg_catalog.substr({name}, 1, {}), 'hex')",
+                BINARY_BYTES + 1
+            )
+        }
+        (Engine::Postgres, _) => format!(
+            "pg_catalog.left({name}::pg_catalog.text, {})",
+            TEXT_CHARS + 1
+        ),
+        (Engine::Mysql, ValueKind::Binary) => {
+            format!("HEX(LEFT({name}, {}))", BINARY_BYTES + 1)
+        }
+        _ => format!(
+            "LEFT(CAST({name} AS CHAR CHARACTER SET utf8mb4), {})",
+            TEXT_CHARS + 1
+        ),
+    }
+}
+fn preview_table(
+    engine: Engine,
+    i: usize,
+    relation: &Relation,
+    columns: Vec<Column>,
+) -> preview::Table {
+    let only = if engine == Engine::Postgres {
+        "ONLY "
+    } else {
+        ""
+    };
+    preview::Table {
+        sql: format!("{only}{}", relation.qualified(engine)),
+        columns: columns
+            .into_iter()
+            .map(|column| {
+                let name = column.structure.name;
+                let raw = format!("s{i}.{}", quote(engine, &name));
+                let kind = column.kind;
+                preview::Column {
+                    name,
+                    display: display(engine, kind, &raw),
+                    raw,
+                    truncation: None,
+                    label: kind.label(),
+                    hidden: column.invisible,
+                    usable: !column.virtual_generated && kind != ValueKind::Unsupported,
+                    comparable: kind.orderable(),
+                    integer: matches!(kind, ValueKind::Integer | ValueKind::Number),
+                    text: kind == ValueKind::Text,
+                }
+            })
+            .collect(),
+    }
+}
+
 struct ReadShape<'a> {
     sql: String,
-    fields: Vec<&'a Column>,
-    filter: Option<&'a Literal>,
+    fields: Vec<ReadColumn>,
+    params: Vec<&'a Literal>,
     limit: usize,
     can_cap: bool,
 }
 
 impl<'a> ReadShape<'a> {
+    fn preview(q: preview::Query<'a>) -> Self {
+        Self {
+            sql: q.sql,
+            fields: q.header,
+            params: q.params,
+            limit: MAX_ROWS,
+            can_cap: true,
+        }
+    }
+
     // SQL fragments come only from fixed templates and validated, quoted
     // catalog names. Predicate values are bound separately by the driver.
     fn build(
@@ -638,25 +797,7 @@ impl<'a> ReadShape<'a> {
                 sql.push_str(", ");
             }
             let name = quote(engine, &column.structure.name);
-            let rendered = match (engine, column.kind) {
-                (Engine::Postgres, ValueKind::Binary) => {
-                    format!(
-                        "pg_catalog.encode(pg_catalog.substr(source.{name}, 1, {}), 'hex')",
-                        BINARY_BYTES + 1
-                    )
-                }
-                (Engine::Postgres, _) => format!(
-                    "pg_catalog.left(source.{name}::pg_catalog.text, {})",
-                    TEXT_CHARS + 1
-                ),
-                (Engine::Mysql, ValueKind::Binary) => {
-                    format!("HEX(LEFT(source.{name}, {}))", BINARY_BYTES + 1)
-                }
-                _ => format!(
-                    "LEFT(CAST(source.{name} AS CHAR CHARACTER SET utf8mb4), {})",
-                    TEXT_CHARS + 1
-                ),
-            };
+            let rendered = display(engine, column.kind, &format!("source.{name}"));
             sql.push_str(&rendered);
         }
         sql.push_str(" FROM ");
@@ -697,8 +838,14 @@ impl<'a> ReadShape<'a> {
         sql.push_str(&format!(" LIMIT {fetch}"));
         Ok(Self {
             sql,
-            fields,
-            filter,
+            fields: fields
+                .into_iter()
+                .map(|c| ReadColumn {
+                    name: c.structure.name.clone(),
+                    data_type: c.kind.label(),
+                })
+                .collect(),
+            params: filter.into_iter().collect(),
             limit,
             can_cap,
         })
@@ -729,7 +876,7 @@ impl ResultRows {
         for (column, value) in shape.fields.iter().zip(&mut values) {
             if let Some(value) = value {
                 self.limited |= clipped(value, TEXT_CHARS);
-                if column.kind == ValueKind::Binary {
+                if column.data_type == "BINARY" {
                     value.make_ascii_uppercase();
                     value.insert_str(0, "0x");
                 }
@@ -747,14 +894,7 @@ impl ResultRows {
 
     fn finish(self, shape: ReadShape<'_>) -> ReadResults {
         ReadResults {
-            columns: shape
-                .fields
-                .into_iter()
-                .map(|column| ReadColumn {
-                    name: column.structure.name.clone(),
-                    data_type: column.kind.label(),
-                })
-                .collect(),
+            columns: shape.fields,
             rows: self.values,
             limited: self.limited,
         }
@@ -768,12 +908,19 @@ async fn pg_data(
     plan: Option<&SelectPlan>,
 ) -> Result<ReadResults, ReadIssue> {
     let shape = ReadShape::build(Engine::Postgres, relation, columns, plan)?;
+    pg_fetch(connection, shape).await
+}
+async fn pg_fetch(
+    connection: &mut PgConnection,
+    shape: ReadShape<'_>,
+) -> Result<ReadResults, ReadIssue> {
     let mut query = sqlx::query(AssertSqlSafe(shape.sql.as_str())).persistent(false);
-    query = match shape.filter {
-        Some(Literal::Integer(value)) => query.bind(*value),
-        Some(Literal::Text(value)) => query.bind(value.as_str()),
-        None => query,
-    };
+    for param in &shape.params {
+        query = match param {
+            Literal::Integer(value) => query.bind(*value),
+            Literal::Text(value) => query.bind(value.as_str()),
+        };
+    }
     let mut rows = query.fetch(connection);
     let mut result = ResultRows::new();
     while let Some(row) = rows.try_next().await.map_err(db_issue)? {
@@ -795,12 +942,19 @@ async fn mysql_data(
     plan: Option<&SelectPlan>,
 ) -> Result<ReadResults, ReadIssue> {
     let shape = ReadShape::build(Engine::Mysql, relation, columns, plan)?;
+    mysql_fetch(connection, shape).await
+}
+async fn mysql_fetch(
+    connection: &mut MySqlConnection,
+    shape: ReadShape<'_>,
+) -> Result<ReadResults, ReadIssue> {
     let mut query = sqlx::query(AssertSqlSafe(shape.sql.as_str())).persistent(false);
-    query = match shape.filter {
-        Some(Literal::Integer(value)) => query.bind(*value),
-        Some(Literal::Text(value)) => query.bind(value.as_str()),
-        None => query,
-    };
+    for param in &shape.params {
+        query = match param {
+            Literal::Integer(value) => query.bind(*value),
+            Literal::Text(value) => query.bind(value.as_str()),
+        };
+    }
     let mut rows = query.fetch(connection);
     let mut result = ResultRows::new();
     while let Some(row) = rows.try_next().await.map_err(db_issue)? {
@@ -845,7 +999,7 @@ mod tests {
         )
         .unwrap();
         let shape = ReadShape::build(Engine::Postgres, &relation, &columns, Some(&plan)).unwrap();
-        assert_eq!(shape.filter, Some(&Literal::Text("O'Brien".into())));
+        assert_eq!(shape.params, vec![&Literal::Text("O'Brien".into())]);
         assert!(shape.sql.contains("\"first\"\"name\""));
         assert!(shape.sql.contains("OPERATOR(pg_catalog.=) $1"));
         assert!(shape.sql.ends_with("LIMIT 257"));
@@ -868,8 +1022,11 @@ mod tests {
         }];
         let shape = ReadShape {
             sql: String::new(),
-            fields: vec![&columns[0]],
-            filter: None,
+            fields: vec![ReadColumn {
+                name: columns[0].structure.name.clone(),
+                data_type: "TEXT",
+            }],
+            params: vec![],
             limit: 2,
             can_cap: true,
         };

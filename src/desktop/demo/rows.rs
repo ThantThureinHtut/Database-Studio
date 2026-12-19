@@ -280,6 +280,13 @@ impl Rows {
             store_id: self.store_id,
             generation: self.generation,
             row_count: self.records.len(),
+            missing: (0..self.columns.len())
+                .map(|index| {
+                    self.records
+                        .iter()
+                        .any(|row| row.values[index].trim().is_empty())
+                })
+                .collect(),
             fields: self
                 .columns
                 .iter()
@@ -315,7 +322,7 @@ impl Rows {
                 && self.records.iter().any(|record| {
                     let value = &record.values[index];
                     if value.trim().is_empty() {
-                        after.required
+                        after.required && plan.fill_value(index).is_none()
                     } else {
                         before.kind != after.kind
                             && !fits_column_type(self.engine, value, after.kind)
@@ -344,6 +351,13 @@ impl Rows {
         }
         for record in &mut self.records {
             record.values.resize(fields.len(), String::new());
+            for (index, value) in record.values.iter_mut().enumerate() {
+                if value.trim().is_empty()
+                    && let Some(fill) = plan.fill_value(index)
+                {
+                    *value = fill.to_owned();
+                }
+            }
         }
         self.history.record(previous, false);
         self.generation += 1;
@@ -1111,7 +1125,7 @@ impl Rows {
     }
 }
 
-fn fits_column_type(engine: Engine, value: &str, kind: &str) -> bool {
+pub(super) fn fits_column_type(engine: Engine, value: &str, kind: &str) -> bool {
     match kind {
         "TEXT" => true,
         "BIGINT" => value.parse::<i64>().is_ok(),
@@ -1269,6 +1283,7 @@ mod tests {
             required: false,
         });
         let plan = Draft::EditColumns {
+            fill: Vec::new(),
             original: original.clone(),
             fields: fields.clone(),
         }
@@ -1311,6 +1326,7 @@ mod tests {
         fields[1].kind = "INT";
         fields[2].name = "contact".into();
         let plan = Draft::EditColumns {
+            fill: Vec::new(),
             original: original.clone(),
             fields,
         }
@@ -1339,6 +1355,7 @@ mod tests {
         let original = rows.column_snapshot();
         let prepare = |fields| {
             Draft::EditColumns {
+                fill: Vec::new(),
                 original: original.clone(),
                 fields,
             }
@@ -1356,11 +1373,42 @@ mod tests {
             kind: "NVARCHAR(50)",
             required: true,
         });
-        assert_eq!(prepare(fields).unwrap_err(), Error::RequiredField);
+        assert_eq!(prepare(fields).unwrap_err(), Error::ColumnFill);
         assert_eq!(
             prepare(original.fields.clone()).unwrap_err(),
             Error::NoColumnChanges
         );
+    }
+
+    #[test]
+    fn required_columns_fill_existing_rows_in_the_same_undo_step() {
+        let (target, mut rows) = sql_server_table();
+        let original = rows.column_snapshot();
+        let mut fields = original.fields.clone();
+        let index = fields.len();
+        fields.push(FieldDraft {
+            name: "phone".into(),
+            kind: "NVARCHAR(50)",
+            required: true,
+        });
+        let mut fill = vec![None; index];
+        fill.push(Some("555-0100".into()));
+        let plan = Draft::EditColumns {
+            original: original.clone(),
+            fields,
+            fill,
+        }
+        .prepare(&target)
+        .unwrap();
+        rows.apply_column_edits(&target, &plan).unwrap();
+        assert!(rows.required(index));
+        assert!(
+            rows.records
+                .iter()
+                .all(|row| row.values[index] == "555-0100")
+        );
+        rows.step_history(&target, false).unwrap();
+        assert_eq!(rows.column_snapshot().fields, original.fields);
     }
 
     #[test]

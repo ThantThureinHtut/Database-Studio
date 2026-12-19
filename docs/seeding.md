@@ -10,7 +10,7 @@ Open **Seed Studio** from a writable relational demo profile. Choose a single or
 
 ## Requirements for optional provider support
 
-Synthetic seeding is the only allowed model-backed feature. Keep local generation available by default. Future provider use requires an explicit choice, a separate API key stored in the OS vault, and approval of the exact data projection and request budget. Use fixed approved endpoints and timeouts. Allow Local / Test, require explicit staging policy, and disable production AI seeding in v1.
+Seed Studio uses a separate provider contract from [SQL Assistant](sql-assistant.md). Keep local generation available by default. Future provider use requires an explicit choice, a separate API key stored in the OS vault, and approval of the exact data projection and request budget. Use fixed approved endpoints and timeouts. Allow Local / Test, require explicit staging policy, and disable production AI seeding in v1.
 
 Send only the approved synthetic field aliases, types, constraints, and generator hints needed for the task. Keep database credentials, real records, existing keys, raw schema text, comments, defaults, and tools local. If the projection is insufficient, use local generation or ask for a revised projection. Generate bulk rows, values constrained by database rules, and key assignments locally.
 

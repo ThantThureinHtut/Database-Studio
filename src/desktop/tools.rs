@@ -5,6 +5,7 @@ mod structure;
 
 pub use converter::Converter;
 pub use relationships::Relationships;
+pub(super) use relationships::{Graph, trace};
 pub use seed::SeedStudio;
 
 use self::structure::StructureEditor;
@@ -14,6 +15,7 @@ use super::demo::{
     structure::{ColumnSnapshot, Error, Plan, ReviewStamp, Target},
 };
 use super::live_catalog::create_plan::CreatePlan;
+use super::profile::Engine;
 use super::status::{Notice, State as Status, Target as StatusTarget};
 use gpui_kit::component::{
     ActiveTheme,
@@ -64,6 +66,7 @@ pub struct Review {
     feedback: Option<Notice>,
     status_focus: FocusHandle,
     finished: bool,
+    destination: Option<String>,
     apply: Option<ApplyDefinition>,
     live_create: Option<LiveCreate>,
 }
@@ -97,15 +100,27 @@ impl Review {
             feedback: None,
             status_focus: cx.focus_handle(),
             finished: false,
+            destination: None,
             apply: None,
             live_create: None,
         }
     }
 
+    pub fn destination(&self) -> Option<&str> {
+        self.destination.as_deref()
+    }
+
+    pub fn update_destination(&mut self, path: String, cx: &mut Context<Self>) {
+        self.destination = Some(path);
+        cx.notify();
+    }
+
     pub fn with_apply(
         mut self,
+        destination: Option<String>,
         apply: impl Fn(&Plan, &mut Window, &mut App) -> Result<(), &'static str> + 'static,
     ) -> Self {
+        self.destination = destination;
         self.apply = Some(Rc::new(apply));
         self
     }
@@ -149,10 +164,6 @@ impl Review {
             self.feedback = error
                 .map(|message| Notice::new(Status::NotApplied, self.status_target).detail(message));
             cx.notify();
-            return false;
-        }
-        if self.action == Action::AddField {
-            self.make_preview(window, cx);
             return false;
         }
         self.review_attempted = true;
@@ -328,7 +339,20 @@ impl Render for Review {
             self.structure.render(self, window, cx)
         };
 
-        let context = if self.is_definition() {
+        let context = if let Some(destination) = &self.destination {
+            format!("Create in  {destination}")
+        } else if let Some(live) = &self.live_create {
+            format!(
+                "Create in  {} / Tables",
+                live.namespace
+                    .as_deref()
+                    .unwrap_or(match self.target.engine {
+                        Engine::Sqlite => "main",
+                        Engine::Mysql => "Current database",
+                        _ => "Default schema",
+                    })
+            )
+        } else if self.is_definition() {
             format!("Namespace {}", self.target.namespace)
         } else if self.action == Action::Namespace {
             format!("{} · Server scope", self.target.endpoint)

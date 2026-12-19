@@ -1,3 +1,6 @@
+pub(in crate::desktop) mod details;
+mod sample;
+pub(in crate::desktop) use sample::Sample;
 mod sql_server;
 mod sqlx;
 
@@ -15,12 +18,13 @@ pub use super::mongo_browse::{
 pub use super::redis_browse::{KeyPage, KeyPreview, KeyTtl};
 
 pub const MAX_ROWS: usize = 256;
-const MAX_COLUMNS: usize = 64;
+pub(super) const MAX_COLUMNS: usize = 64;
 pub(super) const MAX_RESULT_BYTES: usize = 2 * 1024 * 1024;
 const SERVER_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadIssue {
+    WrongTarget,
     InvalidFile,
     ChangedFile,
     Unsupported,
@@ -47,6 +51,9 @@ pub enum ReadIssue {
 impl ReadIssue {
     pub fn message(self) -> &'static str {
         match self {
+            Self::WrongTarget => {
+                "The SQL names a different schema. Change the query target or check the SQL."
+            }
             Self::InvalidFile => "Choose an existing, readable SQLite database file.",
             Self::ChangedFile => "The SQLite file changed. Disconnect and reconnect to read it.",
             Self::Unsupported => "Select one supported read-only SELECT.",
@@ -157,6 +164,7 @@ pub struct StructureColumn {
 
 #[derive(Debug)]
 pub struct TableRead {
+    pub ddl: Option<String>,
     pub data: Result<ReadResults, ReadIssue>,
     pub columns: Vec<StructureColumn>,
 }
@@ -208,6 +216,16 @@ impl<T: Send + 'static> ReadJob<T> {
     }
 }
 
+fn pin_schema(schema: &mut Option<String>, selected: Option<&str>) -> Result<(), ReadIssue> {
+    if let Some(selected) = selected {
+        if schema.as_deref().is_some_and(|s| s != selected) {
+            return Err(ReadIssue::WrongTarget);
+        }
+        *schema = Some(selected.to_owned());
+    }
+    Ok(())
+}
+
 fn server_engine(draft: &ProfileDraft) -> Result<Engine, ReadIssue> {
     if !draft.live || draft.url_mode || draft.ssh {
         return Err(ReadIssue::Unsupported);
@@ -218,7 +236,65 @@ fn server_engine(draft: &ProfileDraft) -> Result<Engine, ReadIssue> {
     }
 }
 
+/// Recognize SQL Server read syntax that the generic editor grammar can reject.
+pub(in crate::desktop) fn is_supported_tsql_read(sql: &str) -> bool {
+    SelectPlan::parse(Engine::SqlServer, sql).is_ok()
+}
+
 impl ReadJob<ReadResults> {
+    /// SQL Preview never submits a mutation. SQLite SELECT uses the existing
+    /// authorizer. All network previews and counts require a typed read plan.
+    pub(in crate::desktop) fn preview(
+        draft: ProfileDraft,
+        session: ReadSession,
+        sql: &str,
+        count: bool,
+    ) -> Result<Self, ReadIssue> {
+        if draft.engine == Engine::Sqlite && !count && matches!(session, ReadSession::Sqlite(_)) {
+            return Self::query(draft, session, sql.to_owned());
+        }
+        let plan = super::server_select::preview::Plan::parse(draft.engine, sql)?;
+        if plan.count != count {
+            return Err(ReadIssue::Unsupported);
+        }
+        Self::planned_preview(draft, session, plan)
+    }
+
+    pub(in crate::desktop) fn preview_step(
+        draft: ProfileDraft,
+        session: ReadSession,
+        sql: &str,
+        stage: super::server_select::preview::select::Stage,
+    ) -> Result<Self, ReadIssue> {
+        let plan = super::server_select::preview::Plan::parse(draft.engine, sql)?.at(stage)?;
+        Self::planned_preview(draft, session, plan)
+    }
+
+    fn planned_preview(
+        draft: ProfileDraft,
+        session: ReadSession,
+        mut plan: super::server_select::preview::Plan,
+    ) -> Result<Self, ReadIssue> {
+        for source in &mut plan.sources {
+            pin_schema(&mut source.schema, draft.query_schema.as_deref())?;
+        }
+        match session {
+            ReadSession::Sqlite(identity) if draft.engine == Engine::Sqlite => Ok(Self {
+                task: JobKind::Sqlite(sqlite_read::ReadJob::preview(draft, identity, plan)?),
+            }),
+            ReadSession::Sqlite(_) => Err(ReadIssue::Unsupported),
+            ReadSession::Server(auth) => {
+                let engine = server_engine(&draft)?;
+                Self::server(async move {
+                    match engine {
+                        Engine::SqlServer => sql_server::inspect_query(&draft, &auth, plan).await,
+                        _ => sqlx::preview(&draft, &auth, plan).await,
+                    }
+                })
+            }
+        }
+    }
+
     pub fn query(
         draft: ProfileDraft,
         session: ReadSession,
@@ -230,7 +306,8 @@ impl ReadJob<ReadResults> {
             }),
             ReadSession::Server(auth) => {
                 let engine = server_engine(&draft)?;
-                let plan = SelectPlan::parse(engine, &sql)?;
+                let mut plan = SelectPlan::parse(engine, &sql)?;
+                pin_schema(&mut plan.schema, draft.query_schema.as_deref())?;
                 Self::server(async move {
                     match engine {
                         Engine::SqlServer => sql_server::query(&draft, &auth, plan).await,

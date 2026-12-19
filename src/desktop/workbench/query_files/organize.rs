@@ -607,6 +607,21 @@ impl Workbench {
                             &completed,
                             cx,
                         );
+                        if result.is_ok() && !is_rename {
+                            let folder = placement
+                                .into
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .filter(|_| {
+                                    placement.into != placement.workspace.path().join("queries")
+                                })
+                                .unwrap_or("Query Files");
+                            let item = if count == 1 { "item" } else { "items" };
+                            window.show_toast(
+                                ToastMessage::success(format!("Moved {count} {item} to {folder}.")),
+                                cx,
+                            );
+                        }
                         view.record_query_move(placement, moved, completed, parents);
                     }
                     view.persist_session(window, cx);

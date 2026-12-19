@@ -33,11 +33,19 @@ if [ -z "$workbench" ]; then
     # copy before the signature is applied.
     xcrun strip -S -x "$app/Contents/MacOS/datastudio"
     install -m 644 "$assets/LICENSE-LUCIDE" "$app/Contents/Resources/LICENSE-LUCIDE"
+    install -m 644 "$assets/../../vendor/gpui-kit/LICENSE-APACHE" "$app/Contents/Resources/LICENSE-GPUI-KIT"
     install -m 644 "$assets/../../assets/database-logos/NOTICE.md" \
         "$app/Contents/Resources/NOTICE-DATABASE-LOGOS.md"
     install -m 644 "$assets/LICENSE-SYNTAX" "$app/Contents/Resources/LICENSE-SYNTAX"
     install -m 644 "$assets/../../assets/fonts/OFL.txt" \
         "$app/Contents/Resources/LICENSE-JETBRAINS-MONO"
+    install -m 644 "$assets/../../assets/themes/NOTICE.txt" \
+        "$app/Contents/Resources/NOTICE-THEMES"
+    mkdir -p "$app/Contents/Resources/themes/bearded"
+    for file in catalog.json LICENSE NOTICE.txt upstream-source.tar.gz; do
+        install -m 644 "$assets/../../assets/themes/bearded/$file" \
+            "$app/Contents/Resources/themes/bearded/$file"
+    done
 else
     /usr/libexec/PlistBuddy -c 'Set :LSMinimumSystemVersion 14.0' "$app/Contents/Info.plist"
     mkdir "$app/Contents/Resources/Workbench"

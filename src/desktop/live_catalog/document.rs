@@ -40,7 +40,7 @@ pub(super) fn mongo_issue(error: mongodb::error::Error) -> Issue {
         ErrorKind::Command(error) if error.code == 13 => Issue::Permission,
         ErrorKind::Command(error) if error.code == 18 => Issue::Authentication,
         ErrorKind::InvalidTlsConfig { .. } => Issue::InvalidCa,
-        ErrorKind::DnsResolve { .. } => Issue::Network,
+        ErrorKind::DnsResolve { .. } => Issue::Dns,
         ErrorKind::Io(error)
             if error
                 .get_ref()
@@ -255,7 +255,7 @@ pub(super) fn redis_issue(error: redis::RedisError) -> Issue {
         Some("NOAUTH" | "WRONGPASS") => Issue::Authentication,
         _ if error.kind() == redis::ErrorKind::AuthenticationFailed => Issue::Authentication,
         _ if error.is_timeout() => Issue::Timeout,
-        _ if error.is_connection_refusal() => Issue::Network,
+        _ if error.is_connection_refusal() => Issue::ConnectionRefused,
         _ => Issue::Unavailable,
     }
 }

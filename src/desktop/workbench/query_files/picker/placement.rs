@@ -4,8 +4,8 @@ use gpui_kit::{
     point, px, size,
 };
 
-const PREFERRED_WIDTH: Pixels = px(650.);
-const PREFERRED_HEIGHT: Pixels = px(370.);
+const PREFERRED_WIDTH: Pixels = px(664.);
+const PREFERRED_HEIGHT: Pixels = px(442.);
 const TITLE_CLEARANCE: Pixels = px(42.);
 const START_TOP: Pixels = px(54.);
 
@@ -54,6 +54,7 @@ mod tests {
     fn default_position_centers_the_panel_below_the_title_bar() {
         let area = Bounds::new(point(px(10.), px(10.)), size(px(1100.), px(680.)));
         let placement = Placement::within(area, px(12.), None);
+        assert_eq!(placement.bounds.size, size(px(664.), px(442.)));
         assert_eq!(placement.bounds.center().x, area.center().x);
         assert_eq!(placement.bounds.top(), px(64.));
         assert_eq!(placement.horizontal_shift, px(0.));

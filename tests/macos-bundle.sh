@@ -46,9 +46,13 @@ iconutil --convert iconset --output "$work/DataStudio.iconset" "$icon"
 test -s "$work/DataStudio.iconset/icon_16x16.png"
 test -s "$work/DataStudio.iconset/icon_512x512@2x.png"
 test -s "$bundle/Contents/Resources/LICENSE-LUCIDE"
+cmp "$root/vendor/gpui-kit/LICENSE-APACHE" "$bundle/Contents/Resources/LICENSE-GPUI-KIT"
 test -s "$bundle/Contents/Resources/NOTICE-DATABASE-LOGOS.md"
 test -s "$bundle/Contents/Resources/LICENSE-SYNTAX"
 test -s "$bundle/Contents/Resources/LICENSE-JETBRAINS-MONO"
+for file in catalog.json LICENSE NOTICE.txt upstream-source.tar.gz; do
+    cmp "$root/assets/themes/bearded/$file" "$bundle/Contents/Resources/themes/bearded/$file"
+done
 codesign --verify --strict "$bundle"
 "$bundle/Contents/MacOS/datastudio"
 

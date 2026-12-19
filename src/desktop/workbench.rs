@@ -1,4 +1,7 @@
+mod assistant;
 mod close_tabs;
+mod commands;
+mod documentation;
 mod edit;
 mod explorer;
 mod panes;
@@ -11,11 +14,14 @@ mod session;
 mod tab_menu;
 mod tab_surfaces;
 mod tables;
+#[cfg(all(feature = "ui-bench", target_os = "macos"))]
+pub(super) mod ui_bench;
 mod updates;
+mod workspace_controls;
 
 use self::explorer::{Explorer, ExplorerProfile, NodeKind};
 use self::panes::{
-    DEFAULT_EXPLORER_WIDTH, Divider, INSET, OutputDock, ResizePane, explorer_width, output_width,
+    DEFAULT_EXPLORER_WIDTH, Divider, INSET, OutputDock, OutputSize, ResizePane, explorer_width,
     panel, with_output,
 };
 use self::query::QueryDraft;
@@ -23,8 +29,9 @@ use self::query_files::{PathChange, QueryFiles, QueryId};
 use self::results::{Owner, ResultsView};
 use self::rows::{RowContext, RowTool};
 use self::tables::{DemoTable, TableId, TableRef};
+use self::workspace_controls::{Preferences, SidebarView};
 use super::chrome::{
-    EngineIcon, UI_TEXT, action_icon, command, hover_hint, icon_button, menu_command, object_icon,
+    UI_TEXT, action_icon, command, hover_hint, icon_button, menu_command, object_icon,
     surface_button,
 };
 use super::connection::{ConnectionEditor, connection_dialog_size};
@@ -36,11 +43,10 @@ use super::demo::{
 use super::profile::{Engine, Field, ProfileDraft};
 use super::status::{Notice, State as Status, Target as StatusTarget};
 use super::storage::ConnectionFolder;
-use super::theme::Appearance;
 use super::toast::{ToastMessage, ToastWindowExt};
 use super::tools::{Converter, Relationships, Review, SeedStudio};
 use gpui_kit::component::{
-    ActiveTheme, Disableable, FocusableExt, Icon, Side, Sizable, TitleBar, WindowExt,
+    ActiveTheme, Disableable, FocusableExt, Icon, Sizable, TitleBar, WindowExt,
     button::{Button, ButtonVariants},
     dialog::DialogEntrance,
     input::EditorState,
@@ -56,15 +62,44 @@ const TAB_HEIGHT: f32 = 30.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ConnectionEntry {
+    Engine(Engine),
     Server,
     Sqlite,
     Sample,
 }
 
+const WELCOME_CHOICES: [(ConnectionEntry, &str, IconName, &str, &str); 3] = [
+    (
+        ConnectionEntry::Server,
+        "connect-server",
+        IconName::Server,
+        "Connect to a database",
+        "Use a database server you already have.",
+    ),
+    (
+        ConnectionEntry::Sqlite,
+        "open-sqlite",
+        IconName::FolderOpen,
+        "Open a SQLite file",
+        "Browse a database file on this computer.",
+    ),
+    (
+        ConnectionEntry::Sample,
+        "try-sample",
+        IconName::Database,
+        "Try sample data",
+        "Explore DataStudio without a database server.",
+    ),
+];
+
 impl ConnectionEntry {
     fn draft(self) -> ProfileDraft {
         let mut draft = ProfileDraft::default();
         draft.live = self != Self::Sample;
+        if let Self::Engine(engine) = self {
+            draft.select_engine(engine);
+            draft.set(Field::Name, engine.name().into());
+        }
         if self == Self::Sqlite {
             draft.select_engine(Engine::Sqlite);
             draft.set(Field::File, String::new());
@@ -88,88 +123,30 @@ impl SessionStartup {
     }
 }
 
-actions!(
-    datastudio_workbench,
-    [
-        NewConnection,
-        QuickOpen,
-        ToggleExplorer,
-        HideExplorer,
-        FocusWorkspace,
-        CloseDataTab,
-        NextWorkspaceTab,
-        PreviousWorkspaceTab,
-        ReopenClosedTab,
-        CloseOtherTabs
-    ]
-);
+pub(super) use commands::*;
 
 pub(super) fn init(cx: &mut App) {
     explorer::init(cx);
     results::init(cx);
     tab_menu::init(cx);
-    let (new_connection, explorer, close_tab, open_query) = if cfg!(target_os = "macos") {
-        ("cmd-n", "cmd-1", "cmd-w", "cmd-o")
-    } else {
-        ("ctrl-n", "ctrl-1", "ctrl-w", "ctrl-o")
-    };
-    cx.bind_keys([
-        KeyBinding::new(new_connection, NewConnection, Some("DataStudioWorkbench")),
-        KeyBinding::new(explorer, ToggleExplorer, Some("DataStudioWorkbench")),
-        KeyBinding::new(
-            if cfg!(target_os = "macos") {
-                "cmd-p"
-            } else {
-                "ctrl-p"
-            },
-            QuickOpen,
-            Some("DataStudioWorkbench"),
-        ),
-        KeyBinding::new(close_tab, CloseDataTab, Some("DataStudioWorkbench")),
-        KeyBinding::new("ctrl-tab", NextWorkspaceTab, Some("DataStudioWorkbench")),
-        KeyBinding::new(
-            "ctrl-shift-tab",
-            PreviousWorkspaceTab,
-            Some("DataStudioWorkbench"),
-        ),
-        KeyBinding::new(
-            if cfg!(target_os = "macos") {
-                "cmd-shift-t"
-            } else {
-                "ctrl-shift-t"
-            },
-            ReopenClosedTab,
-            Some("DataStudioWorkbench"),
-        ),
-        KeyBinding::new(
-            if cfg!(target_os = "macos") {
-                "cmd-alt-t"
-            } else {
-                "ctrl-alt-t"
-            },
-            CloseOtherTabs,
-            Some("DataStudioWorkbench"),
-        ),
-        KeyBinding::new(
-            open_query,
-            query::OpenQueryFile,
-            Some("DataStudioWorkbench"),
-        ),
-        KeyBinding::new("shift-escape", HideExplorer, Some("DataStudioExplorer")),
-        KeyBinding::new("escape", FocusWorkspace, Some("DataStudioExplorer")),
-    ]);
+    commands::bind(cx);
 }
 
 pub struct Workbench {
+    ai: assistant::Config,
+    chat: Option<Entity<assistant::Chat>>,
+    chat_expanded: bool,
+    documentation: Option<Entity<documentation::Reader>>,
     main_window: AnyWindowHandle,
     profiles: Vec<WorkspaceProfile>,
     active: Option<usize>,
     tab: Tab,
-    appearance: Appearance,
+    preferences: Preferences,
+    sidebar_view: SidebarView,
     explorer_width: Pixels,
-    output_dock: OutputDock,
     output_source: Option<query::QuerySource>,
-    output_in_footer: bool,
+    empty_output_open: bool,
+    unconnected_output_size: OutputSize,
     resize_grab: Pixels,
     explorer_open: bool,
     quick_open_origin: Option<Point<Pixels>>,
@@ -194,25 +171,47 @@ pub struct Workbench {
     row_dialogs: Vec<(AnyWindowHandle, WeakEntity<RowTool>)>,
     _appearance_subscription: Subscription,
     _bounds_subscription: Subscription,
+    _split_focus_subscriptions: [Subscription; 2],
     _session_quit_subscription: Subscription,
 }
 
-const WORKSPACE_BAR_HEIGHT: Pixels = px(36.);
+const EXPLORER_HEADER_HEIGHT: Pixels = px(40.);
 
 fn narrow_shell(width: Pixels) -> bool {
     width < px(720.)
 }
 
-fn appearance_icon(appearance: Appearance) -> IconName {
-    match appearance {
-        Appearance::System => IconName::Monitor,
-        Appearance::Light => IconName::Sun,
-        Appearance::Dark => IconName::Moon,
-    }
-}
-
 fn pane() -> Div {
     div().flex().flex_col().min_w_0().min_h_0()
+}
+
+fn select_button(engine: Engine, namespace: &str, name: &str, preferences: Preferences) -> Button {
+    let (left, right) = demo::quote_pair(engine);
+    let quote = |n: &str| {
+        format!(
+            "{left}{}{right}",
+            n.replace(right, &format!("{right}{right}"))
+        )
+    };
+    let object = format!("{}.{}", quote(namespace), quote(name));
+    let sql = if engine == Engine::SqlServer {
+        format!("SELECT TOP (100) * FROM {object};")
+    } else {
+        format!("SELECT * FROM {object} LIMIT 100;")
+    };
+    hover_hint(
+        Button::new("table-select").small().ghost().label("SQL"),
+        "Show sample SELECT",
+        None,
+    )
+    .on_click(move |_, w, c| {
+        results::actions::text_panel(
+            "Sample SELECT".into(),
+            preferences.sql_preview(sql.clone(), c),
+            w,
+            c,
+        )
+    })
 }
 
 fn toolbar(cx: &App) -> Div {
@@ -226,6 +225,73 @@ fn toolbar(cx: &App) -> Div {
         .bg(cx.theme().title_bar)
         .border_color(cx.theme().border)
         .flex_shrink_0()
+}
+
+pub(super) const FOOTER_HEIGHT: Pixels = px(34.);
+
+impl Workbench {
+    fn workspace_footer(
+        &self,
+        index: Option<usize>,
+        tab: Tab,
+        host: Option<AnyWindowHandle>,
+        cx: &Context<Self>,
+    ) -> Div {
+        toolbar(cx)
+            .border_t_1()
+            .flex_nowrap()
+            .px(px(12.))
+            .py_0()
+            // Balance the top divider and the pane gutter above the main footer.
+            .pb(px(1.) + if host.is_none() { INSET } else { px(0.) })
+            .h(FOOTER_HEIGHT)
+            .line_height(px(18.))
+            .text_size(px(13.))
+            .child(self.workspace_breadcrumb(index, tab, host, cx))
+            .children(index.and_then(|index| {
+                let draft = &self.profiles[index].draft;
+                (draft.live || draft.is_read_only()).then(|| {
+                    div()
+                        .flex_none()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(draft.environment_label().to_lowercase())
+                })
+            }))
+            .children(index.and_then(|index| {
+                let detached = host.is_some();
+                let source = self.query_source(index, tab).or_else(|| {
+                    if detached {
+                        None
+                    } else {
+                        self.main_output_source()
+                            .or_else(|| self.query_source(index, Tab::Query))
+                    }
+                })?;
+                self.query_output_footer(source, detached, tab, cx)
+            }))
+    }
+}
+
+fn table_modes(
+    structure: bool,
+    cx: &Context<Workbench>,
+    switch: fn(&mut WorkspaceProfile, bool),
+    index: usize,
+) -> Div {
+    use crate::desktop::chrome::grid::GridButton;
+    results::tool_group()
+        .gap(px(2.))
+        .children([(false, "Data"), (true, "Structure")].map(|(mode, name)| {
+            Button::new(("table-mode", mode as usize))
+                .small()
+                .h(px(26.))
+                .label(name)
+                .grid_tab(structure == mode, cx)
+                .on_click(cx.listener(move |work, _, _, cx| {
+                    switch(&mut work.profiles[index], mode);
+                    cx.notify();
+                }))
+        }))
 }
 
 fn table_controls(cx: &App) -> Div {
@@ -252,8 +318,7 @@ struct WorkspaceProfile {
     pinned_tabs: HashSet<Tab>,
     bookmarks: HashSet<Tab>,
     split: Option<tab_surfaces::TabSplit>,
-    output_height: Option<Pixels>,
-    output_width: Option<Pixels>,
+    output_size: OutputSize,
     detached_tabs: HashMap<Tab, AnyWindowHandle>,
     object_results: Option<Entity<ResultsView>>,
     object_status_focus: FocusHandle,
@@ -261,6 +326,7 @@ struct WorkspaceProfile {
     definition_revision: ReviewRevision,
     rows: [Option<Rows>; Engine::ALL.len()],
     tables: [Vec<DemoTable>; Engine::ALL.len()],
+    table_folders: [explorer::table_folders::TableFolders; Engine::ALL.len()],
     selected_table: TableId,
     show_structure: bool,
     tool: Option<Tool>,
@@ -290,8 +356,7 @@ impl WorkspaceProfile {
             pinned_tabs: HashSet::new(),
             bookmarks: HashSet::new(),
             split: None,
-            output_height: None,
-            output_width: None,
+            output_size: OutputSize::default(),
             detached_tabs: HashMap::new(),
             object_results: None,
             object_status_focus: cx.focus_handle(),
@@ -299,6 +364,7 @@ impl WorkspaceProfile {
             definition_revision: ReviewRevision::default(),
             rows: std::array::from_fn(|_| None),
             tables: std::array::from_fn(|_| Vec::new()),
+            table_folders: Default::default(),
             selected_table: TableId::DEFAULT,
             show_structure: false,
             tool: None,
@@ -391,6 +457,12 @@ impl Tab {
     }
 }
 
+enum ToolSource {
+    Query(Option<query::QueryKey>),
+    TableFolder(Option<explorer::table_folders::TableLocation>),
+    Database(String),
+}
+
 enum Tool {
     Review(Action, Entity<Review>),
     Rows(Action, Entity<RowTool>),
@@ -434,18 +506,21 @@ impl Workbench {
         cx: &mut Context<Self>,
         session: SessionStartup,
     ) -> Self {
-        let appearance = Appearance::default();
-        appearance.apply(window.appearance(), cx);
         let subscription = cx.observe_window_appearance(window, |view, window, cx| {
-            if view.appearance == Appearance::System {
-                view.appearance.apply(window.appearance(), cx);
+            if view.preferences.appearance == super::theme::Appearance::System {
+                view.preferences.appearance.apply(window.appearance(), cx);
             }
         });
         let shell_focus = cx.focus_handle();
         shell_focus.focus(window, cx);
+        let split_focus = cx.focus_handle();
+        let split_focus_subscriptions = [
+            cx.on_focus_in(&split_focus, window, |_, _, cx| cx.notify()),
+            cx.on_focus_out(&split_focus, window, |_, _, _, cx| cx.notify()),
+        ];
         let bounds_subscription = cx.observe_window_bounds(window, |view, window, cx| {
             if view.explorer_open
-                && narrow_shell(window.viewport_size().width)
+                && narrow_shell(view.available_width(window))
                 && view.workspace_surface_focus.contains_focused(window, cx)
             {
                 view.shell_focus.focus(window, cx);
@@ -473,6 +548,10 @@ impl Workbench {
             }
             Ok(None) => (None, Vec::new()),
         };
+        let preferences = session_store
+            .as_ref()
+            .map_or_else(Preferences::default, |store| store.preferences());
+        preferences.appearance.select(window, cx);
         let profiles = restored_profiles
             .into_iter()
             .enumerate()
@@ -518,6 +597,7 @@ impl Workbench {
                 for demo in saved.demo {
                     let engine = demo.engine as usize;
                     profile.rows[engine] = demo.default_rows;
+                    profile.table_folders[engine] = demo.folders;
                     profile.table_names[engine] = demo.default_name;
                     profile.tables[engine] = demo.tables;
                 }
@@ -538,19 +618,27 @@ impl Workbench {
         });
         cx.defer_in(window, |view, window, cx| {
             for index in 0..view.profiles.len() {
+                view.load_open_explorer_branch(index, window, cx);
                 view.refresh_query_files(index, false, window, cx);
             }
+            #[cfg(feature = "explorer-sample")]
+            view.connect_explorer_sample(window, cx);
         });
         Self {
             main_window: window.window_handle(),
             profiles,
             active: None,
+            ai: Default::default(),
+            chat: None,
+            chat_expanded: false,
+            documentation: None,
             tab: Tab::default(),
-            appearance,
+            preferences,
+            sidebar_view: SidebarView::Explorer,
             explorer_width: DEFAULT_EXPLORER_WIDTH,
-            output_dock: OutputDock::Bottom,
             output_source: None,
-            output_in_footer: true,
+            empty_output_open: false,
+            unconnected_output_size: OutputSize::default(),
             resize_grab: px(0.),
             explorer_open: !narrow_shell(window.viewport_size().width),
             shell_focus,
@@ -564,7 +652,7 @@ impl Workbench {
             results_focus: cx.focus_handle(),
             tab_focus: std::array::from_fn(|_| cx.focus_handle()),
             tab_scroll: ScrollHandle::new(),
-            split_focus: cx.focus_handle(),
+            split_focus,
             split_title_focus: cx.focus_handle(),
             tab_settings: tab_menu::TabSettings::default(),
             session_store,
@@ -575,6 +663,7 @@ impl Workbench {
             row_dialogs: Vec::new(),
             _appearance_subscription: subscription,
             _bounds_subscription: bounds_subscription,
+            _split_focus_subscriptions: split_focus_subscriptions,
             _session_quit_subscription: session_quit_subscription,
         }
     }
@@ -585,7 +674,7 @@ impl Workbench {
             (
                 store,
                 self.session_revision,
-                session::Snapshot::capture(&self.profiles),
+                session::Snapshot::capture(&self.profiles, self.preferences),
             )
         })
     }
@@ -617,7 +706,7 @@ impl Workbench {
     fn set_explorer_visible(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.explorer_open = open;
         if !window.last_input_was_keyboard() {
-            if self.tab == Tab::Query && (!open || !narrow_shell(window.viewport_size().width)) {
+            if self.tab == Tab::Query && (!open || !narrow_shell(self.available_width(window))) {
                 let focus = self.query_area_focus.clone();
                 window.on_next_frame(move |window, cx| focus.focus(window, cx));
             } else {
@@ -662,7 +751,7 @@ impl Workbench {
     }
 
     fn show_workspace(&mut self, window: &Window) {
-        if narrow_shell(window.viewport_size().width) {
+        if narrow_shell(self.available_width(window)) {
             self.explorer_open = false;
         }
     }
@@ -725,7 +814,7 @@ impl Workbench {
         });
         let entry_focus = editor.read(cx).entry_focus().clone();
         let file_picker = (entry == ConnectionEntry::Sqlite).then(|| editor.downgrade());
-        window.open_dialog(cx, move |dialog, window, cx| {
+        crate::desktop::dialog::open(window, cx, move |dialog, window, cx| {
             let size = connection_dialog_size(window, cx);
             let editor = editor.clone();
             dialog
@@ -733,14 +822,17 @@ impl Workbench {
                 .entrance(DialogEntrance::None)
                 .w(size.width)
                 .h(size.height)
-                .px_4()
+                .pt(px(12.))
+                .gap(px(10.))
                 .pb_0()
                 .overflow_hidden()
                 .title(if index.is_some() {
                     "Connection settings"
                 } else {
                     match entry {
-                        ConnectionEntry::Server => "Connect to a database",
+                        ConnectionEntry::Server | ConnectionEntry::Engine(_) => {
+                            "Connect to a database"
+                        }
                         ConnectionEntry::Sqlite => "Open a SQLite file",
                         ConnectionEntry::Sample => "New connection",
                     }
@@ -877,6 +969,7 @@ impl Workbench {
     fn open_live_table_designer(
         &mut self,
         index: usize,
+        database: Option<String>,
         namespace: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -894,6 +987,10 @@ impl Workbench {
         profile.definition_revision.invalidate();
         let stamp = profile.definition_revision.capture();
         let mut draft = profile.draft.clone();
+        if let Some(db) = &database {
+            draft.set(Field::Database, db.clone());
+        }
+        profile.set_designer_database(Some(draft.value(Field::Database).to_owned()));
         draft.catalog_scope = crate::desktop::catalog::CatalogScope::default();
         let target = Target::from_profile(&draft);
         let status = StatusTarget::profile(index, target.engine, "Create table");
@@ -943,6 +1040,17 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_tool_at(index, action, ToolSource::Query(key), window, cx);
+    }
+
+    fn open_tool_at(
+        &mut self,
+        index: usize,
+        action: Action,
+        source: ToolSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if action.is_row_change() {
             self.open_row_tool(index, action, window, cx);
             return;
@@ -952,8 +1060,17 @@ impl Workbench {
         if !action.allowed_for(&profile.draft) {
             return;
         }
+        let (key, folder, database) = match source {
+            ToolSource::Query(key) => (key, None, None),
+            ToolSource::TableFolder(folder) => (None, folder, None),
+            ToolSource::Database(database) => (None, None, Some(database)),
+        };
+        let destination = (action == Action::Create && demo::relational(engine))
+            .then(|| profile.table_destination_path(folder));
+        let different_destination = matches!(&profile.tool, Some(Tool::Review(Action::Create,review))
+            if review.read(cx).destination() != destination.as_deref());
         if matches!(&profile.tool, Some(Tool::Review(current, review))
-            if review.read(cx).definition_dirty(cx) && (*current != action || !review.read(cx).can_resume()))
+            if review.read(cx).definition_dirty(cx) && (*current != action || !review.read(cx).can_resume() || different_destination))
         {
             self.tab = Tab::Tool;
             window.show_toast(
@@ -963,14 +1080,17 @@ impl Workbench {
             cx.notify();
             return;
         }
-        if !profile.tool.as_ref().is_some_and(|tool| {
-            tool.action() == action
-                && match tool {
-                    Tool::Review(_, review) => review.read(cx).can_resume(),
-                    Tool::Seed(view) => view.read(cx).can_resume(),
-                    _ => true,
-                }
-        }) {
+        if (action == Action::Relationships && profile.draft.live)
+            || different_destination
+            || !profile.tool.as_ref().is_some_and(|tool| {
+                tool.action() == action
+                    && match tool {
+                        Tool::Review(_, review) => review.read(cx).can_resume(),
+                        Tool::Seed(view) => view.read(cx).can_resume(),
+                        _ => true,
+                    }
+            })
+        {
             profile.review_revision.invalidate();
             profile.tool = Some(match action {
                 Action::Convert => {
@@ -993,9 +1113,32 @@ impl Workbench {
                 }
                 Action::Relationships => {
                     let status_target = StatusTarget::profile(index, engine, "Relationships");
-                    Tool::Relationships(
-                        cx.new(|cx| Relationships::new(&profile.draft, status_target, window, cx)),
-                    )
+                    let owner = cx.entity();
+                    Tool::Relationships(cx.new(|cx| {
+                        let mut view =
+                            Relationships::new(&profile.draft, status_target, window, cx);
+                        if profile.draft.live {
+                            let database = database.unwrap_or_else(|| {
+                                key.map_or_else(
+                                    || profile.draft.value(Field::Database),
+                                    |k| profile.query_database(k),
+                                )
+                                .to_owned()
+                            });
+                            view.set_live(profile.live_graph_in(&database), cx);
+                            cx.observe(&owner, move |view, owner, cx| {
+                                let source = owner
+                                    .read(cx)
+                                    .profiles
+                                    .get(index)
+                                    .ok_or("Connection closed.")
+                                    .and_then(|p| p.live_graph_in(&database));
+                                view.set_live(source, cx);
+                            })
+                            .detach();
+                        }
+                        view
+                    }))
                 }
                 Action::Seed => {
                     let target = profile.object_target();
@@ -1035,10 +1178,12 @@ impl Workbench {
                             if demo::relational(engine)
                                 && matches!(action, Action::Create | Action::AddField)
                             {
-                                review.with_apply(move |plan, window, cx| {
+                                review.with_apply(destination, move |plan, window, cx| {
                                     workspace
                                         .update(cx, |view, cx| {
-                                            view.apply_table_definition(table, plan, window, cx)
+                                            view.apply_table_definition(
+                                                table, plan, folder, window, cx,
+                                            )
                                         })
                                         .unwrap_or(Err("The workspace is no longer available."))
                                 })
@@ -1125,6 +1270,7 @@ impl Workbench {
     fn refresh_rows_for(&mut self, index: usize, only: Option<TableId>, cx: &mut Context<Self>) {
         let profile = &mut self.profiles[index];
         let table = profile.selected_table;
+        profile.refresh_details(only.unwrap_or(table), cx);
         if only.is_none_or(|id| id == table)
             && let (Some(results), Some(rows)) = (&profile.object_results, profile.rows_for(table))
         {
@@ -1137,6 +1283,7 @@ impl Workbench {
         let profile = &mut self.profiles[index];
         profile.review_revision.invalidate();
         profile.invalidate_query_results();
+        profile.refresh_details(profile.selected_table, cx);
         if let (Some(results), Some(rows)) = (&profile.object_results, profile.rows()) {
             results.update(cx, |results, cx| results.refresh_inline_rows(rows, cx));
         }
@@ -1167,97 +1314,7 @@ impl Workbench {
         menu
     }
 
-    fn title_controls(&self, window: &Window, cx: &Context<Self>) -> TitleBar {
-        let appearance = self.appearance;
-        let weak = cx.entity().downgrade();
-        let keyboard = window.last_input_was_keyboard();
-        let controls = div()
-            .flex()
-            .items_center()
-            .min_w_0()
-            .flex_1()
-            .gap_2()
-            .pr_2()
-            .child(
-                hover_hint(
-                    icon_button("toggle-explorer", IconName::PanelLeft, "Database explorer"),
-                    if self.explorer_open {
-                        "Hide Explorer"
-                    } else {
-                        "Show Explorer"
-                    },
-                    Some((&ToggleExplorer, "DataStudioWorkbench")),
-                )
-                .focus_ring(keyboard)
-                .aria_expanded(self.explorer_open)
-                .track_focus(&self.explorer_toggle_focus)
-                .on_click(cx.listener(|view, _, window, cx| {
-                    view.set_explorer_visible(!view.explorer_open, window, cx);
-                })),
-            )
-            .child(
-                command("new-profile", IconName::Plus, "New connection")
-                    .ghost()
-                    .focus_ring(keyboard)
-                    .disabled(self.profile_limit_reached())
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.open_profile_editor(None, window, cx)
-                    })),
-            )
-            .child(div().flex_1())
-            .when(super::updates::Target::current().is_some(), |bar| {
-                bar.child(self.update_button(
-                    narrow_shell(window.viewport_size().width),
-                    keyboard,
-                    cx,
-                ))
-            })
-            .child(
-                hover_hint(
-                    command(
-                        "appearance",
-                        appearance_icon(appearance),
-                        appearance.label(),
-                    ),
-                    "Change appearance",
-                    None,
-                )
-                .ghost()
-                .focus_ring(keyboard)
-                .accessibility_label(format!("Appearance, {}", appearance.label()))
-                .dropdown_menu(move |menu, _, _| {
-                    Appearance::ALL.into_iter().fold(
-                        menu.accessibility_label("Appearance")
-                            .check_side(Side::Right)
-                            .min_w(px(188.)),
-                        |menu, choice| {
-                            let weak = weak.clone();
-                            menu.item(
-                                menu_command(appearance_icon(choice), choice.label())
-                                    .checked(choice == appearance)
-                                    .on_click(move |_, window, cx| {
-                                        let _ = weak.update(cx, |view, cx| {
-                                            view.appearance = choice;
-                                            choice.select(window, cx);
-                                            cx.notify();
-                                        });
-                                    }),
-                            )
-                        },
-                    )
-                }),
-            );
-        let owner = cx.weak_entity();
-        TitleBar::new()
-            .on_close_window(move |_, window, cx| {
-                let _ = owner.update(cx, |view, cx| view.request_quit(window, cx));
-            })
-            .bg(cx.theme().title_bar)
-            .when(window.is_fullscreen(), |bar| bar.pl_0())
-            .child(controls)
-    }
-
-    fn sidebar(&self, narrow: bool, cx: &Context<Self>) -> impl IntoElement {
+    fn sidebar(&self, narrow: bool, width: Pixels, cx: &Context<Self>) -> impl IntoElement {
         pane()
             .id("database-explorer")
             .key_context("DataStudioExplorer")
@@ -1265,7 +1322,7 @@ impl Workbench {
                 view.set_explorer_visible(false, window, cx);
             }))
             .on_action(cx.listener(|view, _: &FocusWorkspace, window, cx| {
-                if narrow_shell(window.viewport_size().width) {
+                if narrow_shell(view.available_width(window)) {
                     view.set_explorer_visible(false, window, cx);
                 } else {
                     view.focus_workspace(window, cx);
@@ -1276,29 +1333,42 @@ impl Workbench {
             .bg(cx.theme().sidebar)
             .child(
                 toolbar(cx)
+                    .flex_nowrap()
+                    .gap_1()
                     .border_b_1()
-                    .min_h(WORKSPACE_BAR_HEIGHT)
-                    .px_2()
+                    .min_h(EXPLORER_HEADER_HEIGHT)
+                    .px_3()
                     .py_0()
                     .bg(cx.theme().sidebar)
                     .justify_between()
-                    .child(Label::new("Databases").font_weight(FontWeight::SEMIBOLD))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(
+                                if self.sidebar_view == SidebarView::Explorer && width < px(222.) {
+                                    "Explorer"
+                                } else {
+                                    self.sidebar_view.label()
+                                },
+                            ),
+                    )
                     .child(div().flex_1())
                     .children((!narrow).then(|| {
-                        let weak = cx.entity().downgrade();
+                        let focus = self.shell_focus.clone();
                         icon_button("explorer-layout", IconName::Ellipsis, "Explorer layout")
                             .size(px(26.))
                             .dropdown_menu(move |menu, _, _| {
-                                let weak = weak.clone();
-                                menu.accessibility_label("Explorer layout").item(
-                                    menu_command(IconName::RotateCw, "Reset width").on_click(
-                                        move |_, _, cx| {
-                                            let _ = weak.update(cx, |view, cx| {
-                                                view.reset_pane_size(ResizePane::Explorer, cx);
-                                            });
-                                        },
-                                    ),
-                                )
+                                menu.accessibility_label("Explorer layout")
+                                    .action_context(focus.clone())
+                                    .min_w(px(230.))
+                                    .item(workspace_command(
+                                        IconName::RotateCw,
+                                        "Reset width",
+                                        Box::new(ResetExplorerWidth),
+                                    ))
                             })
                     }))
                     .child(
@@ -1320,35 +1390,16 @@ impl Workbench {
                 )
             })
             .when(!self.profiles.is_empty(), |sidebar| {
-                sidebar.child(self.explorer_list(cx))
+                sidebar
+                    .when(self.sidebar_view == SidebarView::Explorer, |sidebar| {
+                        sidebar.child(self.explorer_toolbar(cx))
+                    })
+                    .child(self.explorer_list(width, cx))
             })
     }
 
     fn empty(&self, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
-        let choices = [
-            (
-                ConnectionEntry::Server,
-                "connect-server",
-                IconName::Server,
-                "Connect to a database",
-                "Use a database server you already have.",
-            ),
-            (
-                ConnectionEntry::Sqlite,
-                "open-sqlite",
-                IconName::FolderOpen,
-                "Open a SQLite file",
-                "Browse a database file on this computer.",
-            ),
-            (
-                ConnectionEntry::Sample,
-                "try-sample",
-                IconName::Database,
-                "Try sample data",
-                "Explore DataStudio without a database server.",
-            ),
-        ];
         pane()
             .size_full()
             .p_4()
@@ -1367,61 +1418,54 @@ impl Workbench {
                             .font_weight(FontWeight::SEMIBOLD)
                             .mb_2(),
                     )
-                    .children(
-                        choices
-                            .into_iter()
-                            .map(|(entry, id, icon, title, description)| {
-                                Button::new(id)
-                                    .outline()
-                                    .w_full()
-                                    .min_h(px(58.))
-                                    .h_auto()
-                                    .p_3()
-                                    .bg(theme.sidebar)
-                                    .accessibility_label(title)
-                                    .when(entry == ConnectionEntry::Server, |button| {
-                                        button.track_focus(&self.workspace_start_focus)
-                                    })
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.show_profile_editor(None, entry, window, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .flex()
-                                            .items_center()
-                                            .gap_3()
-                                            .child(
-                                                Icon::from(icon)
-                                                    .size(px(18.))
-                                                    .text_color(theme.primary),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .items_start()
-                                                    .gap_1()
-                                                    .child(
-                                                        Label::new(title)
-                                                            .font_weight(FontWeight::SEMIBOLD),
-                                                    )
-                                                    .child(
-                                                        Label::new(description)
-                                                            .text_size(px(12.))
-                                                            .text_color(theme.muted_foreground),
-                                                    ),
-                                            )
-                                            .child(
-                                                Icon::from(IconName::ChevronRight)
-                                                    .size(px(14.))
-                                                    .text_color(theme.muted_foreground),
-                                            ),
+                    .children(WELCOME_CHOICES.into_iter().map(
+                        |(entry, id, icon, title, description)| {
+                            super::chrome::flat_button(id, title, true, theme)
+                                .aria_description(description)
+                                .w_full()
+                                .min_h(px(58.))
+                                .p_3()
+                                .border_1()
+                                .border_color(theme.input)
+                                .bg(theme.sidebar)
+                                .hover(|style| style.bg(theme.button_hover))
+                                .active(|style| style.bg(theme.button_active))
+                                .when(entry == ConnectionEntry::Server, |button| {
+                                    button.track_focus(
+                                        &self
+                                            .workspace_start_focus
+                                            .clone()
+                                            .tab_index(0)
+                                            .tab_stop(true),
                                     )
-                            }),
-                    ),
+                                })
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.show_profile_editor(None, entry, window, cx);
+                                }))
+                                .gap_3()
+                                .child(Icon::from(icon).size(px(18.)).text_color(theme.primary))
+                                .child(
+                                    pane()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .items_start()
+                                        .gap_1()
+                                        .line_height(rems(1.25))
+                                        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(theme.muted_foreground)
+                                                .child(description),
+                                        ),
+                                )
+                                .child(
+                                    Icon::from(IconName::ChevronRight)
+                                        .size(px(14.))
+                                        .text_color(theme.muted_foreground),
+                                )
+                        },
+                    )),
             )
     }
 
@@ -1473,7 +1517,7 @@ impl Workbench {
         };
         let keyboard_focused = window.last_input_was_keyboard() && focus.is_focused(window);
         let theme = cx.theme();
-        let color = if selected {
+        let color = if painted_active {
             theme.tab_active_foreground
         } else {
             theme.tab_foreground
@@ -1486,7 +1530,7 @@ impl Workbench {
             .text_size(px(UI_TEXT))
             .focus_ring(false)
             .track_focus(focus)
-            .toggled(selected)
+            .toggled(painted_active)
             .accessibility_label(accessible_name)
             .child(
                 div()
@@ -1507,7 +1551,7 @@ impl Workbench {
                         div().min_w_0().max_w(px(160.)).truncate().child(label),
                         cx,
                     ))
-                    .children(file_status.dots(cx))
+                    .children(file_status.problem_badge(cx))
                     .children(connection.filter(|_| !settings.shorten_titles).map(|name| {
                         div()
                             .flex()
@@ -1524,11 +1568,9 @@ impl Workbench {
                     view.split_title_focus.focus(window, cx);
                 } else {
                     view.tab = tab;
-                    if let Tab::QueryFile(id) = tab {
-                        view.select_explorer_node(index, NodeKind::QueryEntry(id));
-                    }
                     view.workspace_tab_focus(index, tab).focus(window, cx);
                 }
+                view.mark_workspace_item(index, tab);
                 cx.notify();
                 if event.click_count() == 2 {
                     window.dispatch_action(Box::new(ShowContextMenu), cx);
@@ -1564,7 +1606,7 @@ impl Workbench {
             .border_color(if keyboard_focused {
                 theme.ring
             } else if painted_active {
-                theme.primary
+                theme.tab_active_foreground.opacity(0.22)
             } else {
                 theme.transparent
             })
@@ -1691,58 +1733,6 @@ impl Workbench {
         cx.notify();
     }
 
-    fn workspace(&self, index: usize, window: &Window, cx: &Context<Self>) -> Div {
-        let profile = &self.profiles[index];
-        let engine = profile.draft.engine;
-        let access = profile.draft.environment_label();
-        let endpoint = profile.draft.endpoint_preview().unwrap_or_default();
-        pane()
-            .size_full()
-            .child(
-                toolbar(cx)
-                    .border_b_1()
-                    .min_h(WORKSPACE_BAR_HEIGHT)
-                    .flex_nowrap()
-                    .px_2()
-                    .py_0()
-                    .child(EngineIcon(engine))
-                    .child(
-                        Label::new(profile.draft.value(Field::Name).to_owned())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .max_w(px(180.))
-                            .min_w_0()
-                            .truncate(),
-                    )
-                    .child(
-                        Label::new(engine.name())
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.))
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .child(
-                        Label::new(endpoint)
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.))
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .children(profile.draft.is_read_only().then(|| {
-                        gpui_kit::component::Icon::from(IconName::LockKeyhole)
-                            .size(px(14.))
-                            .text_color(cx.theme().muted_foreground)
-                    }))
-                    .child(
-                        Label::new(access)
-                            .flex_shrink_0()
-                            .text_size(px(12.))
-                            .text_color(cx.theme().muted_foreground),
-                    ),
-            )
-            .child(self.workspace_surfaces(index, window, cx))
-    }
-
     fn tab_strip(id: &'static str, cx: &App) -> Stateful<Div> {
         div()
             .id(id)
@@ -1760,36 +1750,23 @@ impl Workbench {
 
     fn main_tab_strip(&self, index: usize, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let profile = &self.profiles[index];
-        Self::tab_strip("main-tab-strip", cx)
-            .child(
-                div()
-                    .id("workspace-tabs")
-                    .flex()
-                    .gap_1()
-                    .min_w_0()
-                    .flex_1()
-                    .items_center()
-                    .overflow_x_scroll()
-                    .track_scroll(&self.tab_scroll)
-                    .children(
-                        profile
-                            .ordered_main_tabs(self.tab_settings.pinned_first)
-                            .into_iter()
-                            .map(|tab| self.workspace_tab(index, tab, false, window, cx)),
-                    ),
-            )
-            .child(
-                hover_hint(
-                    icon_button("edit-profile", IconName::Settings, "Connection settings"),
-                    "Connection settings",
-                    None,
-                )
-                .size(px(26.))
-                .flex_shrink_0()
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.open_profile_editor(Some(index), window, cx);
-                })),
-            )
+        Self::tab_strip("main-tab-strip", cx).child(
+            div()
+                .id("workspace-tabs")
+                .flex()
+                .gap_1()
+                .min_w_0()
+                .flex_1()
+                .items_center()
+                .overflow_x_scroll()
+                .track_scroll(&self.tab_scroll)
+                .children(
+                    profile
+                        .ordered_main_tabs(self.tab_settings.pinned_first)
+                        .into_iter()
+                        .map(|tab| self.workspace_tab(index, tab, false, window, cx)),
+                ),
+        )
     }
 
     fn tab_body(&self, index: usize, tab: Tab, in_split: bool, cx: &Context<Self>) -> Div {
@@ -1859,34 +1836,34 @@ impl Workbench {
 
         let engine = profile.draft.engine;
         let structure = demo::relational(engine) && profile.show_structure;
-        pane()
-            .flex_1()
-            .child(self.record_toolbar(index, profile, cx))
-            .child(if structure {
-                self.structure_view(index, profile, cx)
-            } else {
-                pane()
-                    .flex_1()
-                    .children(
-                        profile
-                            .object_results
-                            .as_ref()
-                            .filter(|results| results.read(cx).is_empty())
-                            .map(|_| {
-                                Notice::new(
-                                    Status::Empty,
-                                    StatusTarget::profile(index, engine, "Data"),
-                                )
-                                .detail("This table has no rows yet.")
-                                .render("object-empty", None, cx)
-                            }),
-                    )
-                    .children(profile.object_results.clone())
-                    .children(self.staged_toolbar(index, profile, cx))
+        let tools = self.record_toolbar(index, profile, cx);
+        let body = pane().flex_1();
+        if structure {
+            return body
+                .child(tools.standalone(cx))
+                .child(self.structure_view(index, profile, cx));
+        }
+        let Some(grid) = profile.object_results.clone() else {
+            return body.child(tools.standalone(cx));
+        };
+        let empty = grid.read(cx).is_empty();
+        body.child(tools.with_grid(grid))
+            .when(empty, |body| {
+                body.child(
+                    Notice::new(Status::Empty, StatusTarget::profile(index, engine, "Data"))
+                        .detail("This table has no rows yet.")
+                        .render("object-empty", None, cx),
+                )
             })
+            .children(self.staged_toolbar(index, profile, cx))
     }
 
-    fn record_toolbar(&self, index: usize, profile: &WorkspaceProfile, cx: &Context<Self>) -> Div {
+    fn record_toolbar(
+        &self,
+        index: usize,
+        profile: &WorkspaceProfile,
+        cx: &Context<Self>,
+    ) -> results::TableTools {
         let engine = profile.draft.engine;
         let table = profile.table_ref(index);
         let rows = profile.rows_for(table.id);
@@ -1897,47 +1874,50 @@ impl Workbench {
         let saved_drafts = demo::relational(engine)
             && rows.is_some_and(|rows| rows.count() > 0 && !rows.is_uncertain());
         let can_restore = can_write && rows.is_some_and(Rows::has_starting_point);
-        let tabs = [(false, "Data"), (true, "Structure")];
-        toolbar(cx)
-            .border_b_1()
-            .min_h(px(40.))
-            .when(demo::relational(engine), |bar| {
-                bar.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_shrink_0()
-                        .p(px(2.))
-                        .gap(px(2.))
-                        .rounded_md()
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().background)
-                        .children(tabs.map(|(display_structure, name)| {
-                            Button::new(("table-mode", display_structure as usize))
-                                .small()
-                                .w(px(78.))
-                                .h(px(26.))
-                                .label(name)
-                                .when(structure == display_structure, |button| button.primary())
-                                .when(structure != display_structure, |button| button.ghost())
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.profiles[index].show_structure = display_structure;
-                                    cx.notify();
-                                }))
-                        })),
+        let relational = demo::relational(engine);
+        let leading = results::tool_group()
+            .when(relational, |bar| {
+                let target = profile.target_for(table.id);
+                bar.child(table_modes(
+                    structure,
+                    cx,
+                    |p, mode| p.show_structure = mode,
+                    index,
+                ))
+                .child(results::actions::divider(cx))
+                .child(
+                    hover_hint(
+                        Button::new("table-ddl").small().ghost().label("DDL"),
+                        "Show table definition",
+                        None,
+                    )
+                    .disabled(rows.is_none())
+                    .on_click(cx.listener(move |view, _, w, c| {
+                        let profile = &view.profiles[index];
+                        if let Some(rows) = profile.rows_for(table.id) {
+                            results::actions::text_panel(
+                                "Table definition".into(),
+                                view.preferences
+                                    .sql_preview(target.ddl(rows.column_snapshot().fields), c),
+                                w,
+                                c,
+                            );
+                        }
+                    })),
                 )
             })
-            .child(div().flex_1())
-            .when(!structure && can_write, |bar| {
-                bar.child(
-                    command("add-data-row", IconName::Plus, Action::Add.label(engine))
-                        .outline()
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.open_row_tool_for(table, Action::Add, window, cx);
-                        })),
-                )
-            })
+            .when(
+                !structure && can_write && (!demo::relational(engine) || rows.is_none()),
+                |bar| {
+                    bar.child(
+                        command("add-data-row", IconName::Plus, Action::Add.label(engine))
+                            .outline()
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.open_row_tool_for(table, Action::Add, window, cx);
+                            })),
+                    )
+                },
+            )
             .when(structure && demo::relational(engine), |bar| {
                 bar.child(
                     command(
@@ -1954,57 +1934,65 @@ impl Workbench {
             })
             .when(can_restore || saved_drafts, |bar| {
                 bar.child(
-                    icon_button("table-history-actions", IconName::Ellipsis, "Table history")
-                        .size(px(26.))
-                        .dropdown_menu({
-                            let weak = cx.weak_entity();
-                            move |mut menu, _, _| {
-                                menu = menu.accessibility_label("Table history");
-                                if can_restore {
-                                    let weak = weak.clone();
-                                    menu = menu.item(
-                                        menu_command(IconName::Undo2, "Restore starting point…")
-                                            .on_click(move |_, window, cx| {
-                                                let _ = weak.update(cx, |view, cx| {
-                                                    view.confirm_restore_start(table, window, cx)
-                                                });
-                                            }),
-                                    );
-                                }
-                                if saved_drafts && can_write {
-                                    let weak = weak.clone();
-                                    menu = menu.item(
-                                        menu_command(IconName::ShieldCheck, "Saved row changes…")
-                                            .on_click(move |_, window, cx| {
-                                                let _ = weak.update(cx, |view, cx| {
-                                                    view.open_row_tool_for(
-                                                        table,
-                                                        Action::ReviewRows,
-                                                        window,
-                                                        cx,
-                                                    )
-                                                });
-                                            }),
-                                    );
-                                }
-                                if saved_drafts {
-                                    let weak = weak.clone();
-                                    menu = menu.item(
-                                        menu_command(IconName::Trash, "Remove saved drafts…")
-                                            .on_click(move |_, window, cx| {
-                                                let _ = weak.update(cx, |view, cx| {
-                                                    view.confirm_remove_saved_drafts(
-                                                        table, window, cx,
-                                                    )
-                                                });
-                                            }),
-                                    );
-                                }
-                                menu
+                    hover_hint(
+                        icon_button("table-history-actions", IconName::Clock, "Table history"),
+                        "Table history",
+                        None,
+                    )
+                    .size(px(22.))
+                    .dropdown_menu({
+                        let weak = cx.weak_entity();
+                        move |mut menu, _, _| {
+                            menu = menu.accessibility_label("Table history");
+                            if can_restore {
+                                let weak = weak.clone();
+                                menu = menu.item(
+                                    menu_command(IconName::Undo2, "Restore starting point…")
+                                        .on_click(move |_, window, cx| {
+                                            let _ = weak.update(cx, |view, cx| {
+                                                view.confirm_restore_start(table, window, cx)
+                                            });
+                                        }),
+                                );
                             }
-                        }),
+                            if saved_drafts && can_write {
+                                let weak = weak.clone();
+                                menu = menu.item(
+                                    menu_command(IconName::ShieldCheck, "Saved row changes…")
+                                        .on_click(move |_, window, cx| {
+                                            let _ = weak.update(cx, |view, cx| {
+                                                view.open_row_tool_for(
+                                                    table,
+                                                    Action::ReviewRows,
+                                                    window,
+                                                    cx,
+                                                )
+                                            });
+                                        }),
+                                );
+                            }
+                            if saved_drafts {
+                                let weak = weak.clone();
+                                menu = menu.item(
+                                    menu_command(IconName::Trash, "Remove saved drafts…").on_click(
+                                        move |_, window, cx| {
+                                            let _ = weak.update(cx, |view, cx| {
+                                                view.confirm_remove_saved_drafts(table, window, cx)
+                                            });
+                                        },
+                                    ),
+                                );
+                            }
+                            menu
+                        }
+                    }),
                 )
-            })
+            });
+        let sql = relational.then(|| {
+            let target = profile.target_for(table.id);
+            select_button(engine, target.namespace, target.object(), self.preferences)
+        });
+        results::TableTools { leading, sql }
     }
 
     fn staged_toolbar(
@@ -2153,6 +2141,16 @@ impl Workbench {
         let Some(tool) = &profile.tool else {
             return div();
         };
+        if matches!(tool, Tool::Relationships(_)) {
+            return pane().size_full().child(
+                div()
+                    .id("relationship-content")
+                    .track_focus(&self.tool_content_focus)
+                    .tab_stop(false)
+                    .size_full()
+                    .child(tool.render()),
+            );
+        }
         let is_definition =
             matches!(tool, Tool::Review(_, review) if review.read(cx).is_definition());
         div()
@@ -2217,7 +2215,13 @@ impl Workbench {
                 let table = profile.table_ref(index);
                 let rows = profile.rows_for_mut(table.id);
                 profile.object_results = Some(cx.new(|cx| {
-                    let mut view = ResultsView::new(source, Owner::Object(table), workbench, cx);
+                    let mut view = ResultsView::new(
+                        source,
+                        Owner::Object(table),
+                        workbench,
+                        self.preferences.grid,
+                        cx,
+                    );
                     view.set_workspace_rows(rows, cx);
                     view
                 }));
@@ -2228,7 +2232,20 @@ impl Workbench {
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(docs) = self.documentation.clone() {
+            return docs.into_any_element();
+        }
         let viewport = window.viewport_size();
+        if self
+            .chat
+            .as_ref()
+            .is_some_and(|state| !state.read(cx).current(self))
+        {
+            self.chat = None;
+            self.chat_expanded = false;
+        }
+        let chat_only = self.chat_only(window);
+        let viewport = size(self.available_width(window), viewport.height);
         let narrow = narrow_shell(viewport.width);
         let explorer_covers_workspace = narrow && self.explorer_open;
         let divider = Divider::new(ResizePane::Explorer);
@@ -2245,17 +2262,16 @@ impl Render for Workbench {
                 self.ensure_tab_data(index, split.tab, cx);
             }
         }
-        let output_dock = self.output_dock.for_width(viewport.width);
-        let output = self.main_output_source().and_then(|source| {
-            self.database_output(source, false, viewport, cx)
-                .map(|panel| (source.profile, panel))
-        });
-        let workbench_width = if let Some((index, _)) = &output
+        let output_dock = self.preferences.output_dock.for_width(viewport.width);
+        let output = if chat_only {
+            None
+        } else {
+            self.main_database_output(viewport, cx)
+        };
+        let workbench_width = if let Some((profile, _)) = &output
             && output_dock != OutputDock::Bottom
         {
-            viewport.width
-                - output_width(self.profiles[*index].output_width, viewport.width)
-                - INSET * 2.
+            viewport.width - self.output_size(*profile).width(viewport.width) - INSET * 2.
         } else {
             viewport.width
         };
@@ -2264,11 +2280,14 @@ impl Render for Workbench {
             .track_focus(&self.shell_focus)
             .tab_stop(false)
             .key_context("DataStudioWorkbench")
-            .on_action(cx.listener(|view, _: &query::ToggleDatabaseOutput, _, cx| {
-                if let Some(index) = view.main_output_source() {
-                    view.toggle_database_output(index, cx);
-                }
+            .on_action(cx.listener(|view, _: &OpenDocumentation, w, cx| {
+                view.open_documentation(None, w, cx)
             }))
+            .on_action(
+                cx.listener(|view, _: &query::ToggleDatabaseOutput, window, cx| {
+                    view.toggle_main_output(window, cx);
+                }),
+            )
             .on_action(cx.listener(|view, _: &query::SaveQuery, window, cx| {
                 if let Some((index, tab)) = view.active_workspace_tab(window, cx)
                     && let Some(source) = view.query_source(index, tab)
@@ -2290,26 +2309,33 @@ impl Render for Workbench {
                 view.show_quick_open(window, cx);
             }))
             .on_action(cx.listener(|view, _: &query::OpenQueryFile, window, cx| {
-                if let Some(index) = view.active {
-                    view.open_query_file(index, window, cx);
-                } else {
-                    window.show_toast(
-                        ToastMessage::info(
-                            "Select a connection in Explorer before opening a query file.",
-                        ),
-                        cx,
-                    );
-                }
+                view.open_query_file_for_active_profile(window, cx);
             }))
             .on_action(cx.listener(|view, _: &query::ImportSqlFile, window, cx| {
                 view.import_sql_file(window, cx);
             }))
             .on_action(cx.listener(|view, _: &ToggleExplorer, window, cx| {
-                view.set_explorer_visible(!view.explorer_open, window, cx);
+                view.toggle_sidebar(SidebarView::Explorer, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &ResetExplorerWidth, _, cx| {
+                view.reset_pane_size(ResizePane::Explorer, cx);
+            }))
+            .on_action(cx.listener(|view, _: &ToggleQueryFiles, window, cx| {
+                view.toggle_sidebar(SidebarView::Files, window, cx);
+            }))
+            .on_action(
+                cx.listener(|view, _: &OpenAssistant, window, cx| view.open_assistant(window, cx)),
+            )
+            .on_action(cx.listener(|_, _: &OpenPlugins, w, cx| {
+                workspace_controls::settings::open_plugins(cx.entity(), w, cx);
+            }))
+            .on_action(cx.listener(|view, _: &OpenWorkspaceSettings, window, cx| {
+                view.open_workspace_settings(window, cx);
             }))
             .on_action(cx.listener(|view, _: &CloseDataTab, window, cx| {
                 if let Some(index) = view.active
-                    && !(view.explorer_open && narrow_shell(window.viewport_size().width))
+                    && !view.chat_only(window)
+                    && !(view.explorer_open && narrow_shell(view.available_width(window)))
                 {
                     let tab = view.focused_workspace_tab(index, window, cx);
                     view.close_data_tab(index, tab, window, cx);
@@ -2396,20 +2422,29 @@ impl Render for Workbench {
                             OutputDock::Right => panes.pr_0(),
                         })
                         .bg(cx.theme().muted)
-                        .children(self.explorer_open.then(|| {
-                            panel(cx.theme().sidebar, self.sidebar(narrow, cx), cx)
+                        .children((!chat_only && self.explorer_open).then(|| {
+                            let width = if explorer_covers_workspace {
+                                viewport.width - INSET * 2.
+                            } else {
+                                explorer_width(self.explorer_width, workbench_width)
+                            };
+                            panel(cx.theme().sidebar, self.sidebar(narrow, width, cx), cx)
                                 .id("explorer-panel")
                                 .flex_shrink_0()
-                                .w(if explorer_covers_workspace {
-                                    viewport.width - INSET * 2.
-                                } else {
-                                    explorer_width(self.explorer_width, workbench_width)
-                                })
+                                .w(width)
                         }))
-                        .children((self.explorer_open && !narrow).then(|| divider.gutter(cx)))
-                        .children((!explorer_covers_workspace).then(|| {
+                        .children(
+                            (!chat_only && self.explorer_open && !narrow)
+                                .then(|| divider.gutter(cx)),
+                        )
+                        .children((!chat_only && !explorer_covers_workspace).then(|| {
                             let contents = if let Some(index) = self.active {
-                                self.workspace(index, window, cx)
+                                pane().size_full().child(self.workspace_surfaces(
+                                    index,
+                                    workbench_width,
+                                    window,
+                                    cx,
+                                ))
                             } else {
                                 self.empty(cx)
                             };
@@ -2418,6 +2453,21 @@ impl Render for Workbench {
                                 .track_focus(&self.workspace_surface_focus)
                                 .tab_stop(false)
                                 .flex_1()
+                        }))
+                        .children(self.chat.clone().map(|chat| {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .rounded(px(8.))
+                                .bg(cx.theme().background)
+                                .when_else(
+                                    chat_only,
+                                    |d| d.flex_1(),
+                                    |d| d.ml(INSET).flex_shrink_0().w(panes::CHAT_WIDTH),
+                                )
+                                .child(chat)
                         })),
                     cx,
                 ),
@@ -2425,30 +2475,21 @@ impl Render for Workbench {
                 output_dock,
                 cx,
             ))
-            .child(
-                toolbar(cx)
-                    .border_t_1()
-                    .justify_between()
-                    .flex_nowrap()
-                    .px_2()
-                    .py_0()
-                    .h(px(26.))
-                    .text_size(px(12.))
-                    .child(self.workspace_breadcrumb(self.active, self.tab, cx))
-                    .children(self.active.and_then(|index| {
-                        let footer = self
-                            .query_source(index, self.tab)
-                            .or_else(|| self.main_output_source())
-                            .or_else(|| self.query_source(index, Tab::Query))?;
-                        self.query_output_footer(footer, false, cx)
-                    })),
-            )
+            .child(self.workspace_footer(
+                self.active,
+                self.active.map_or(Tab::Overview, |index| {
+                    self.focused_workspace_tab(index, window, cx)
+                }),
+                None,
+                cx,
+            ))
+            .into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ConnectionEntry, Engine, Field, narrow_shell};
+    use super::{Engine, Field, narrow_shell};
     use gpui_kit::px;
 
     #[test]
@@ -2459,13 +2500,16 @@ mod tests {
 
     #[test]
     fn welcome_routes_start_with_the_right_mode_and_no_live_sample_path() {
-        let server = ConnectionEntry::Server.draft();
+        let [server, sqlite, sample] = super::WELCOME_CHOICES.map(|(entry, _, _, title, help)| {
+            assert!(!title.is_empty() && !help.is_empty());
+            entry.draft()
+        });
         assert_eq!(server.engine, Engine::Postgres);
         assert!(server.live && server.is_read_only());
-        let sqlite = ConnectionEntry::Sqlite.draft();
+
         assert_eq!(sqlite.engine, Engine::Sqlite);
         assert!(sqlite.live && sqlite.is_read_only());
         assert!(sqlite.value(Field::File).is_empty());
-        assert!(!ConnectionEntry::Sample.draft().live);
+        assert!(!sample.live);
     }
 }

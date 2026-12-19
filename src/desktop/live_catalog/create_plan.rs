@@ -40,16 +40,34 @@ impl CreatePlanError {
 
 /// A single, bounded schema change. The only SQL exposed to an adapter is built
 /// from this grammar and the selected engine's identifier and type renderers.
+#[derive(Clone)]
 pub(in crate::desktop) struct CreatePlan {
     engine: Engine,
     target: Name,
     kind: Kind,
-    source_namespace: Option<String>,
+    source: Option<Name>,
     sql: String,
+}
+
+pub(in crate::desktop) struct ParsedColumn {
+    pub name: String,
+    pub data_type: String,
+    pub required: Option<bool>,
+    pub primary: bool,
 }
 
 impl CreatePlan {
     pub(in crate::desktop) fn parse(engine: Engine, text: &str) -> Result<Self, CreatePlanError> {
+        Self::parse_with_columns(engine, text, |_| {})
+    }
+
+    // Reuse the same grammar for the offline designer. Consumers must discard
+    // all collected columns if any part of the statement fails validation.
+    pub(in crate::desktop) fn parse_with_columns(
+        engine: Engine,
+        text: &str,
+        column: impl FnMut(ParsedColumn),
+    ) -> Result<Self, CreatePlanError> {
         if !crate::desktop::demo::relational(engine) {
             return Err(CreatePlanError::UnsupportedEngine);
         }
@@ -72,9 +90,9 @@ impl CreatePlan {
         };
 
         let target = parser.name()?;
-        let (sql, source_namespace) = match kind {
+        let (sql, source) = match kind {
             Kind::Table => {
-                let definition = parser.table_definition()?;
+                let definition = parser.table_definition(column)?;
                 if engine == Engine::Mysql && parser.keyword("ENGINE") {
                     parser.punctuation('=');
                     if !parser.keyword("InnoDB") {
@@ -107,7 +125,7 @@ impl CreatePlan {
                         "{prefix}{destination}{security} AS SELECT {fields} FROM {}",
                         source.quoted(engine)
                     ),
-                    source.namespace,
+                    Some(source),
                 )
             }
             _ => unreachable!(),
@@ -121,7 +139,7 @@ impl CreatePlan {
             engine,
             target,
             kind,
-            source_namespace,
+            source,
             sql,
         })
     }
@@ -171,7 +189,7 @@ impl CreatePlan {
             engine,
             target,
             kind: Kind::Table,
-            source_namespace: None,
+            source: None,
             sql,
         })
     }
@@ -199,6 +217,32 @@ impl CreatePlan {
         )
     }
 
+    /// Bind both sides of the validated DDL before presenting it for approval.
+    pub(in crate::desktop) fn in_schema(mut self, schema: &str) -> Result<Self, CreatePlanError> {
+        if !allowed_namespace(self.engine, schema)
+            || self.namespace().is_some_and(|s| s != schema)
+            || self.source_namespace().is_some_and(|s| s != schema)
+        {
+            return Err(CreatePlanError::InvalidIdentifier);
+        }
+        check_identifier(self.engine, schema)?;
+        self.sql = self.sql_in_namespace(schema);
+        self.target.namespace = Some(schema.to_owned());
+        if let Some(source) = &mut self.source {
+            let original = source.quoted(self.engine);
+            let prefix = self
+                .sql
+                .strip_suffix(&original)
+                .ok_or(CreatePlanError::InvalidDefinition)?;
+            source.namespace = Some(schema.to_owned());
+            self.sql = format!("{prefix}{}", source.quoted(self.engine));
+        }
+        if self.sql.len() > MAX_SQL_BYTES {
+            return Err(CreatePlanError::TooLarge);
+        }
+        Ok(self)
+    }
+
     pub(in crate::desktop) fn kind(&self) -> Kind {
         self.kind
     }
@@ -212,10 +256,11 @@ impl CreatePlan {
     }
 
     pub(in crate::desktop) fn source_namespace(&self) -> Option<&str> {
-        self.source_namespace.as_deref()
+        self.source.as_ref()?.namespace.as_deref()
     }
 }
 
+#[derive(Clone)]
 struct Name {
     namespace: Option<String>,
     object: String,
@@ -332,7 +377,10 @@ impl<'a> Parser<'a> {
         Name::validated(self.engine, namespace, object)
     }
 
-    fn table_definition(&mut self) -> Result<String, CreatePlanError> {
+    fn table_definition(
+        &mut self,
+        mut collect: impl FnMut(ParsedColumn),
+    ) -> Result<String, CreatePlanError> {
         self.require_punctuation('(')?;
         let mut columns = Vec::new();
         let mut names = HashSet::new();
@@ -356,30 +404,38 @@ impl<'a> Parser<'a> {
             }
             let data_type = self.data_type()?;
             let mut column = format!("{} {data_type}", quoted_identifier(self.engine, &name));
-            let mut nullability_defined = false;
+            let mut required = None;
+            let mut primary = false;
             loop {
                 if self.keyword("NOT") {
-                    if nullability_defined || !self.keyword("NULL") {
+                    if required.is_some() || !self.keyword("NULL") {
                         return Err(CreatePlanError::InvalidDefinition);
                     }
                     column.push_str(" NOT NULL");
-                    nullability_defined = true;
+                    required = Some(true);
                 } else if self.keyword("NULL") {
-                    if nullability_defined {
+                    if required.is_some() {
                         return Err(CreatePlanError::InvalidDefinition);
                     }
                     column.push_str(" NULL");
-                    nullability_defined = true;
+                    required = Some(false);
                 } else if self.keyword("PRIMARY") {
                     if inline_key || !self.keyword("KEY") {
                         return Err(CreatePlanError::InvalidColumns);
                     }
                     column.push_str(" PRIMARY KEY");
                     inline_key = true;
+                    primary = true;
                 } else {
                     break;
                 }
             }
+            collect(ParsedColumn {
+                name,
+                data_type,
+                required,
+                primary,
+            });
             columns.push(column);
             if !self.punctuation(',') {
                 self.require_punctuation(')')?;
@@ -613,7 +669,7 @@ fn take_identifier(
     Err(CreatePlanError::InvalidIdentifier)
 }
 
-fn check_identifier(engine: Engine, name: &str) -> Result<(), CreatePlanError> {
+pub(super) fn check_identifier(engine: Engine, name: &str) -> Result<(), CreatePlanError> {
     let length_ok = match engine {
         Engine::Postgres => name.len() <= 63,
         Engine::Mysql => name.encode_utf16().count() <= 64,
@@ -933,5 +989,24 @@ mod tests {
             CreatePlan::parse(Engine::SqlServer, "CREATE TABLE t (x NVARCHAR(4001))").err(),
             Some(CreatePlanError::UnsupportedType)
         );
+    }
+}
+
+#[test]
+fn scoped_ddl_binds_the_destination_and_view_source_before_review() {
+    for engine in [Engine::Postgres, Engine::SqlServer] {
+        let pin = |sql: &str| CreatePlan::parse(engine, sql).unwrap().in_schema("sales");
+        let view = pin("CREATE VIEW current_orders AS SELECT id FROM orders").unwrap();
+        assert_eq!(view.namespace(), Some("sales"));
+        assert_eq!(view.source_namespace(), Some("sales"));
+        assert_eq!(
+            view.sql()
+                .matches(&quoted_identifier(engine, "sales"))
+                .count(),
+            2
+        );
+        assert_eq!(view.sql(), view.sql_in_namespace("sales"));
+        assert!(pin("CREATE TABLE other.orders (id INT)").is_err());
+        assert!(pin("CREATE VIEW current_orders AS SELECT id FROM other.orders").is_err());
     }
 }

@@ -3,8 +3,17 @@ use gpui_kit::{AnyElement, Hsla, IntoElement, ParentElement, Pixels, Styled, div
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::desktop) enum ExplorerIcon {
+    Column,
+    Required,
+    Primary,
+    Key,
+    Foreign,
+    Index,
+    DefaultValue,
+    SortPair,
     FolderClosed,
     FolderOpen,
+    Database,
     Schema,
     Table,
     Collection,
@@ -19,13 +28,17 @@ pub(in crate::desktop) enum ExplorerIcon {
     DatabaseObjects,
     ServerObjects,
     QueryFiles,
+    VirtualViews,
+    Sessions,
+    Console,
+    QueryMenu,
 }
 
 macro_rules! asset {
     ($name:literal) => {
         (
             concat!("explorer/", $name, ".svg"),
-            include_bytes!(concat!("../../../assets/explorer/", $name, ".svg")),
+            include_bytes!(concat!("../../../assets/explorer/", $name, ".svg")) as &[u8],
         )
     };
 }
@@ -62,11 +75,20 @@ macro_rules! masked_folder {
 }
 
 impl ExplorerIcon {
-    pub(super) const SIZE: Pixels = px(17.);
+    pub(super) const SIZE: Pixels = px(16.);
 
-    pub(in crate::desktop) const ALL: [Self; 16] = [
+    pub(in crate::desktop) const ALL: [Self; 29] = [
+        Self::Column,
+        Self::Required,
+        Self::Primary,
+        Self::Key,
+        Self::Foreign,
+        Self::Index,
+        Self::DefaultValue,
+        Self::SortPair,
         Self::FolderClosed,
         Self::FolderOpen,
+        Self::Database,
         Self::Schema,
         Self::Table,
         Self::Collection,
@@ -81,18 +103,40 @@ impl ExplorerIcon {
         Self::DatabaseObjects,
         Self::ServerObjects,
         Self::QueryFiles,
+        Self::VirtualViews,
+        Self::Sessions,
+        Self::Console,
+        Self::QueryMenu,
     ];
     pub(super) fn assets() -> impl Iterator<Item = (&'static str, &'static [u8])> {
         Self::ALL
-            .map(Self::asset)
             .into_iter()
+            .filter(|icon| *icon != Self::VirtualViews)
+            .map(Self::asset)
             .chain(Self::ALL.into_iter().filter_map(Self::base_layer))
+            .chain([
+                asset!("column-accent"),
+                asset!("expand"),
+                asset!("collapse"),
+            ])
     }
 
     const fn asset(self) -> (&'static str, &'static [u8]) {
         match self {
-            Self::FolderClosed => asset!("folder-closed"),
+            Self::Column => asset!("column"),
+            Self::Required => asset!("column-required"),
+            Self::Primary => asset!("column-primary"),
+            Self::Key => asset!("key"),
+            Self::Foreign => asset!("foreign-key"),
+            Self::Index => asset!("index"),
+            Self::DefaultValue => asset!("default-value"),
+            Self::SortPair => asset!("sort-pair"),
+            Self::Sessions => asset!("sessions"),
+            Self::QueryMenu => asset!("query-menu"),
+            Self::Console => asset!("console"),
+            Self::FolderClosed | Self::VirtualViews => asset!("folder-closed"),
             Self::FolderOpen => asset!("folder-open"),
+            Self::Database => asset!("database"),
             Self::Schema => asset!("schema"),
             Self::Table => asset!("table"),
             Self::Collection => asset!("collection"),
@@ -112,6 +156,8 @@ impl ExplorerIcon {
 
     const fn base_layer(self) -> Option<(&'static str, &'static [u8])> {
         match self {
+            Self::Sessions => Some(asset!("virtual-grid")),
+            Self::Primary => Some(asset!("column-primary-base")),
             Self::DatabaseObjects => Some(masked_folder!("group-folder", "database-folder-badge")),
             Self::ServerObjects => {
                 Some(masked_folder!("server-group-folder", "server-folder-badge"))
@@ -121,7 +167,7 @@ impl ExplorerIcon {
             Self::SqlFile => Some(masked_surface!(
                 "query-sql-sheet",
                 "query-sql",
-                "M4 2.5h7.5a2 2 0 0 1 2 2v8h-7a2 2 0 0 1-2-2v-5h-2v-1A2 2 0 0 1 4 2.5Z"
+                "M2 2.5h8a2 2 0 0 1 2 2v8.75H5.5a2 2 0 0 1-2-2V4.5h-3v-.5A1.5 1.5 0 0 1 2 2.5Z"
             )),
             _ => None,
         }
@@ -129,7 +175,10 @@ impl ExplorerIcon {
 
     pub(in crate::desktop) fn ink(self, dark: bool, selected: bool) -> Hsla {
         let accent = match self {
-            Self::FolderOpen
+            Self::VirtualViews => return rgb(if dark { 0xb180fa } else { 0x7540aa }).into(),
+            Self::Database
+            | Self::Sessions
+            | Self::FolderOpen
             | Self::FolderClosed
             | Self::Filegroup
             | Self::DatabaseObjects
@@ -137,11 +186,38 @@ impl ExplorerIcon {
             | Self::QueryFiles
             | Self::SqlFile
             | Self::Principal => Accent::Blue,
-            Self::Table | Self::Schema | Self::Collation => return Self::group_folder_ink(dark),
+            Self::Column
+            | Self::Required
+            | Self::SortPair
+            | Self::Table
+            | Self::Schema
+            | Self::QueryMenu
+            | Self::Console
+            | Self::Collation => return Self::group_folder_ink(dark),
             Self::Collection | Self::JsonFile => Accent::Cyan,
-            Self::Keyspace | Self::RedisFile => Accent::Amber,
+            Self::Foreign | Self::Index => Accent::Blue,
+            Self::DefaultValue => Accent::Green,
+            Self::Key | Self::Primary | Self::Keyspace | Self::RedisFile => Accent::Amber,
             Self::Ddl => Accent::Orange,
         };
+        if dark && !selected {
+            match self {
+                Self::Primary | Self::Key => return rgb(0xf2c55c).into(),
+                Self::Database
+                | Self::Sessions
+                | Self::DatabaseObjects
+                | Self::ServerObjects
+                | Self::QueryFiles
+                | Self::SqlFile
+                | Self::FolderOpen
+                | Self::FolderClosed
+                | Self::Index
+                | Self::Foreign => {
+                    return rgb(0x538af6).into();
+                }
+                _ => {}
+            }
+        }
         let mut ink = accent.ink(dark);
         if dark && selected {
             ink.l = (ink.l + 0.05).min(1.);
@@ -150,7 +226,25 @@ impl ExplorerIcon {
     }
 
     pub(in crate::desktop) fn group_folder_ink(dark: bool) -> Hsla {
-        rgb(if dark { 0xe3e7ef } else { 0x465570 }).into()
+        rgb(if dark { 0xc3c5cb } else { 0x465570 }).into()
+    }
+
+    pub(in crate::desktop) fn disclosure(expanded: bool, dark: bool) -> gpui_kit::component::Icon {
+        gpui_kit::component::Icon::empty()
+            .path(if expanded {
+                "explorer/collapse.svg"
+            } else {
+                "explorer/expand.svg"
+            })
+            .size(Self::SIZE)
+            .text_color(Self::group_folder_ink(dark))
+    }
+
+    pub(in crate::desktop) fn menu_glyph(self, dark: bool) -> gpui_kit::component::Icon {
+        gpui_kit::component::Icon::empty()
+            .path(self.asset().0)
+            .size(Self::SIZE)
+            .text_color(self.ink(dark, false))
     }
 
     pub(in crate::desktop) fn glyph(self, dark: bool, selected: bool) -> AnyElement {
@@ -166,8 +260,21 @@ impl ExplorerIcon {
                     svg()
                         .path(base)
                         .size(Self::SIZE)
-                        .text_color(Self::group_folder_ink(dark)),
+                        .text_color(if self == Self::Sessions {
+                            Self::VirtualViews.ink(dark, selected)
+                        } else {
+                            Self::group_folder_ink(dark)
+                        }),
                 )
+                .children((self == Self::Primary).then(|| {
+                    svg()
+                        .path("explorer/column-accent.svg")
+                        .size(Self::SIZE)
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .text_color(Self::Foreign.ink(dark, selected))
+                }))
                 .child(glyph.absolute().top_0().left_0())
                 .into_any_element();
         }

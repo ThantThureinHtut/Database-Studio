@@ -90,12 +90,16 @@ use Value::{Integer as I, Null as N, Text as T};
 static TABLES: [Table; 4] = [
     Table {
         name: "customers",
-        columns: &[Column::primary("id"), Column::value("name")],
+        columns: &[
+            Column::primary("id"),
+            Column::value("name"),
+            Column::value("email"),
+        ],
         identity: &[0],
         rows: &[
-            &[I(1), T("Alex Tan")],
-            &[I(2), T("Sam Lee")],
-            &[I(3), T("Mira Wong")],
+            &[I(1), T("Alex Tan"), T("alex@example.test")],
+            &[I(2), T("Sam Lee"), T("sam@example.test")],
+            &[I(3), T("Mira Wong"), T("mira@example.test")],
         ],
     },
     Table {
@@ -264,6 +268,7 @@ impl Edge {
             })
     }
 
+    #[cfg(test)]
     pub fn endpoint_selected(&self, table: TableId, column: usize) -> bool {
         [self.child, self.parent]
             .iter()

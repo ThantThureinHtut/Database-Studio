@@ -5,7 +5,25 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
+use serde::{Deserialize, Serialize};
 use std::{cell::Cell, rc::Rc};
+
+pub(super) const CHAT_WIDTH: Pixels = px(384.);
+pub(super) fn workspace_width(width: Pixels, chat_open: bool) -> Pixels {
+    if chat_open {
+        (width - CHAT_WIDTH - INSET).max(px(0.))
+    } else {
+        width
+    }
+}
+impl Workbench {
+    pub(super) fn available_width(&self, window: &Window) -> Pixels {
+        workspace_width(window.viewport_size().width, self.chat.is_some())
+    }
+    pub(super) fn chat_only(&self, window: &Window) -> bool {
+        self.chat.is_some() && (self.chat_expanded || window.viewport_size().width < px(740.))
+    }
+}
 
 pub(super) const INSET: Pixels = px(3.);
 pub(super) const EXPLORER_GAP: Pixels = px(3.);
@@ -13,7 +31,7 @@ const EDITOR_GAP: Pixels = px(2.);
 const OUTPUT_GAP: Pixels = px(3.);
 const MIN_OUTPUT_HEIGHT: Pixels = px(104.);
 const RESERVED_UPPER_HEIGHT: Pixels = px(238.);
-pub(super) const DEFAULT_EXPLORER_WIDTH: Pixels = px(264.);
+pub(super) const DEFAULT_EXPLORER_WIDTH: Pixels = px(458.);
 const MIN_EXPLORER_WIDTH: Pixels = px(184.);
 const MIN_WORKSPACE_WIDTH: Pixels = px(280.);
 pub(super) const DEFAULT_SPLIT: f32 = 0.5;
@@ -44,7 +62,8 @@ pub(super) fn output_height(requested: Option<Pixels>, viewport: Pixels) -> Pixe
         .clamp(MIN_OUTPUT_HEIGHT.min(maximum), maximum)
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum OutputDock {
     #[default]
     Bottom,
@@ -72,9 +91,28 @@ pub(super) fn output_width(requested: Option<Pixels>, viewport: Pixels) -> Pixel
         .clamp(px(300.), maximum)
 }
 
+#[derive(Default)]
+pub(super) struct OutputSize {
+    height: Option<Pixels>,
+    width: Option<Pixels>,
+}
+
+impl OutputSize {
+    pub(super) fn width(&self, viewport_width: Pixels) -> Pixels {
+        output_width(self.width, viewport_width)
+    }
+
+    pub(super) fn fit(&self, pane: Div, dock: OutputDock, viewport: Size<Pixels>) -> Div {
+        match dock {
+            OutputDock::Bottom => pane.h(output_height(self.height, viewport.height)),
+            OutputDock::Left | OutputDock::Right => pane.h_full().w(self.width(viewport.width)),
+        }
+    }
+}
+
 pub(super) fn with_output(
     upper: impl IntoElement,
-    output: Option<(usize, Div)>,
+    output: Option<(Option<usize>, Div)>,
     dock: OutputDock,
     cx: &Context<Workbench>,
 ) -> Stateful<Div> {
@@ -154,8 +192,14 @@ pub(super) fn panel(color: Hsla, content: impl IntoElement, cx: &App) -> Div {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ResizePane {
     Explorer,
-    Editors { profile: usize, axis: Axis },
-    Output { profile: usize, dock: OutputDock },
+    Editors {
+        profile: usize,
+        axis: Axis,
+    },
+    Output {
+        profile: Option<usize>,
+        dock: OutputDock,
+    },
 }
 
 impl ResizePane {
@@ -307,6 +351,19 @@ impl Divider {
 }
 
 impl Workbench {
+    pub(super) fn output_size(&self, profile: Option<usize>) -> &OutputSize {
+        profile.map_or(&self.unconnected_output_size, |index| {
+            &self.profiles[index].output_size
+        })
+    }
+
+    fn output_size_mut(&mut self, profile: Option<usize>) -> &mut OutputSize {
+        match profile {
+            Some(index) => &mut self.profiles[index].output_size,
+            None => &mut self.unconnected_output_size,
+        }
+    }
+
     fn resize_pane(
         &mut self,
         target: ResizePane,
@@ -321,7 +378,10 @@ impl Workbench {
             - target.gap() / 2.;
         match target {
             ResizePane::Explorer => {
-                self.explorer_width = explorer_width(requested - INSET, bounds.size.width);
+                self.explorer_width = explorer_width(
+                    requested - INSET,
+                    workspace_width(bounds.size.width, self.chat.is_some()),
+                );
             }
             ResizePane::Editors { profile, axis } => {
                 let Some(split) = self.profiles[profile]
@@ -339,11 +399,19 @@ impl Workbench {
             }
             ResizePane::Output { profile, dock } => {
                 let viewport = window.viewport_size();
-                let profile = &mut self.profiles[profile];
+                let detached = profile.is_some_and(|i| {
+                    self.profiles[i]
+                        .detached_tabs
+                        .values()
+                        .any(|h| h.window_id() == window.window_handle().window_id())
+                });
+                let output_viewport =
+                    workspace_width(viewport.width, self.chat.is_some() && !detached);
+                let size = self.output_size_mut(profile);
                 match dock {
                     OutputDock::Bottom => {
                         let height = bounds.size.height - requested - target.gap() - INSET;
-                        profile.output_height = Some(output_height(Some(height), viewport.height));
+                        size.height = Some(output_height(Some(height), viewport.height));
                     }
                     OutputDock::Left | OutputDock::Right => {
                         let width = if dock == OutputDock::Left {
@@ -351,7 +419,7 @@ impl Workbench {
                         } else {
                             bounds.size.width - requested - target.gap()
                         } - INSET;
-                        profile.output_width = Some(output_width(Some(width), viewport.width));
+                        size.width = Some(output_width(Some(width), output_viewport));
                     }
                 }
             }
@@ -367,10 +435,13 @@ impl Workbench {
                     split.fraction = DEFAULT_SPLIT;
                 }
             }
-            ResizePane::Output { profile, dock } => match dock {
-                OutputDock::Bottom => self.profiles[profile].output_height = None,
-                OutputDock::Left | OutputDock::Right => self.profiles[profile].output_width = None,
-            },
+            ResizePane::Output { profile, dock } => {
+                let size = self.output_size_mut(profile);
+                match dock {
+                    OutputDock::Bottom => size.height = None,
+                    OutputDock::Left | OutputDock::Right => size.width = None,
+                }
+            }
         }
         cx.notify();
     }
@@ -385,12 +456,24 @@ mod tests {
     use gpui_kit::px;
 
     #[test]
+    fn chat_reserves_its_gutter_before_sizing_sibling_panes() {
+        let width = super::workspace_width;
+        assert_eq!(width(px(1120.), false), px(1120.));
+        assert!(super::super::narrow_shell(width(px(1000.), true)));
+        let remaining = width(px(1120.), true);
+        assert!(!super::super::narrow_shell(remaining));
+        assert!(OutputDock::Right.for_width(remaining) == OutputDock::Bottom);
+        assert!(OutputDock::Left.for_width(width(px(1400.), true)) == OutputDock::Left);
+        assert!(remaining - explorer_width(px(750.), remaining) >= px(280.));
+    }
+
+    #[test]
     fn explorer_resizes_past_its_old_cap_and_keeps_a_workspace() {
         assert_eq!(explorer_width(px(90.), px(1120.)), px(184.));
         assert_eq!(explorer_width(px(650.), px(1120.)), px(650.));
         assert_eq!(explorer_width(px(1800.), px(1120.)), px(831.));
         assert_eq!(explorer_width(px(1800.), px(720.)), px(431.));
-        assert_eq!(explorer_width(DEFAULT_EXPLORER_WIDTH, px(1120.)), px(264.));
+        assert_eq!(explorer_width(DEFAULT_EXPLORER_WIDTH, px(1400.)), px(458.));
     }
 
     #[test]

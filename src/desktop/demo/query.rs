@@ -154,8 +154,18 @@ impl Results {
     }
 
     pub fn ordered_page(&self, index: usize, order: Option<&[usize]>) -> Page {
-        let start = index.saturating_mul(PAGE_ROWS).min(self.len);
-        let end = (start + PAGE_ROWS).min(self.len);
+        self.page_with_size(index, order, PAGE_ROWS)
+    }
+    pub(crate) fn page_with_size(
+        &self,
+        index: usize,
+        order: Option<&[usize]>,
+        size: usize,
+    ) -> Page {
+        let len = order.map_or(self.len, <[usize]>::len);
+        let size = size.clamp(1, 1000);
+        let start = index.saturating_mul(size).min(len);
+        let end = (start + size).min(len);
         let unprojected = self.snapshot.as_ref().filter(|snapshot| {
             snapshot
                 .first()
@@ -342,6 +352,17 @@ mod tests {
     use super::super::super::{catalog, profile::Environment};
     use super::{Cell, Column, Denial, Engine, Layout, PAGE_ROWS, ProfileDraft, Results, plan};
     use std::sync::Arc;
+
+    #[test]
+    fn filtered_result_pages_use_the_length_of_the_visible_row_index() {
+        let results = Results::object(Engine::Postgres);
+        let filtered = results.ordered_page(0, Some(&[1]));
+        assert_eq!(filtered.start, 0);
+        assert_eq!(filtered.rows.len(), 1);
+        assert_eq!(filtered.rows[0], results.page(0).rows[1]);
+        assert!(results.ordered_page(1, Some(&[1])).rows.is_empty());
+        assert!(results.ordered_page(0, Some(&[])).rows.is_empty());
+    }
 
     #[test]
     fn snapshot_pages_share_rows_when_reordered() {

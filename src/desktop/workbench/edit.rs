@@ -6,7 +6,7 @@ use crate::desktop::demo::{
 use crate::desktop::toast::{ToastMessage, ToastWindowExt};
 use gpui_kit::component::{
     ActiveTheme, WindowExt,
-    button::{Button, ButtonVariants},
+    button::ButtonVariants,
     input::{Input, InputState},
     label::Label,
     menu::PopupMenuItem,
@@ -109,7 +109,7 @@ impl Workbench {
                 field,
                 "This changes the structure of the offline demo table.".into(),
                 loss,
-                "Delete column",
+                "Delete",
                 window,
                 cx,
             );
@@ -140,7 +140,7 @@ impl Workbench {
         let stamp = Rc::new(profile.review_revision.capture());
         let workbench = cx.weak_entity();
         let focus = input.read(cx).focus_handle(cx);
-        window.open_dialog(cx, move |dialog, _, _| {
+        crate::desktop::dialog::open(window, cx, move |dialog, _, _| {
             let input = input.clone();
             let input_for_form = input.clone();
             let status = error.clone();
@@ -148,7 +148,7 @@ impl Workbench {
             let workbench = workbench.clone();
             let stamp = stamp.clone();
             dialog
-                .w(px(420.))
+                .width(px(360.))
                 .centered()
                 .entrance(gpui_kit::component::dialog::DialogEntrance::None)
                 .title(edit.title())
@@ -173,16 +173,14 @@ impl Workbench {
                     )
                 })
                 .footer(
-                    div()
-                        .flex()
-                        .gap_2()
+                    crate::desktop::dialog::actions()
                         .child(
-                            Button::new("cancel-workspace-edit")
+                            crate::desktop::dialog::action_button("cancel-workspace-edit")
                                 .label("Cancel")
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
                         .child(
-                            Button::new("apply-workspace-edit")
+                            crate::desktop::dialog::action_button("apply-workspace-edit")
                                 .primary()
                                 .label("Apply")
                                 .on_click(move |_, window, cx| {

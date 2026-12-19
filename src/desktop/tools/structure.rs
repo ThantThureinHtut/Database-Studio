@@ -130,6 +130,7 @@ struct Column {
     kind: ColumnType,
     _type_changes: Subscription,
     required: bool,
+    fill: Option<DraftInput>,
     entry: bool,
 }
 
@@ -295,6 +296,7 @@ impl StructureEditor {
             kind,
             _type_changes: changes,
             required: original.is_some_and(|field| field.required),
+            fill: None,
             entry,
         }
     }
@@ -372,6 +374,15 @@ impl StructureEditor {
                     },
                     None if let Some(original) = &self.original_columns => Draft::EditColumns {
                         original: original.clone(),
+                        fill: definition_columns(columns)
+                            .map(|column| {
+                                column
+                                    .fill
+                                    .as_ref()
+                                    .map(|input| input.text(cx))
+                                    .filter(|value| !value.is_empty())
+                            })
+                            .collect(),
                         fields,
                     },
                     None if fields.is_empty() => return Err(Error::MissingColumnName),
@@ -602,14 +613,18 @@ impl StructureEditor {
                                     Checkbox::new(("allow-null", id))
                                         .small()
                                         .checked(!id_column && !column.required)
-                                        .disabled(adding && !existing || id_column)
+                                        .disabled(
+                                            id_column || adding && self.original_columns.is_none(),
+                                        )
                                         .accessibility_label(format!(
                                             "Allow nulls for column {}",
                                             position + 1
                                         ))
                                         .on_change(cx.listener(
-                                            move |view, checked: &bool, _, cx| {
-                                                view.structure.update_field(id, Some(!checked));
+                                            move |view, checked: &bool, window, cx| {
+                                                view.structure.set_definition_required(
+                                                    id, !checked, window, cx,
+                                                );
                                                 view.review_attempted = false;
                                                 cx.notify();
                                             },
@@ -782,6 +797,62 @@ impl StructureEditor {
         }
     }
 
+    fn set_definition_required(
+        &mut self,
+        id: usize,
+        required: bool,
+        window: &mut Window,
+        cx: &mut Context<Review>,
+    ) {
+        let Form::Fields { columns, .. } = &mut self.form else {
+            return;
+        };
+        let Some((index, column)) = columns
+            .iter_mut()
+            .enumerate()
+            .find(|(_, column)| column.id == id)
+        else {
+            return;
+        };
+        column.required = required;
+        if required
+            && column.fill.is_none()
+            && self
+                .original_columns
+                .as_ref()
+                .is_some_and(|original| original.needs_value(index))
+        {
+            column.fill = Some(DraftInput::new("", VALUE_BYTES, window, cx));
+        }
+    }
+
+    fn fill_fields(&self, cx: &App) -> impl Iterator<Item = Div> + '_ {
+        let Form::Fields { columns, .. } = &self.form else {
+            return Vec::new().into_iter();
+        };
+        columns
+            .iter()
+            .filter_map(|column| {
+                let input = column.fill.as_ref().filter(|_| column.required)?;
+                let name = column.name.text(cx);
+                Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .flex_wrap()
+                        .child(Label::new(format!("Fill empty values for {name}")))
+                        .child(
+                            Input::new(&input.entity)
+                                .w(px(230.))
+                                .aria_label(format!("Value for existing rows in {name}")),
+                        ),
+                )
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
     fn update_field(&mut self, id: usize, required: Option<bool>) {
         if let Form::Fields { columns, .. } = &mut self.form {
             if let Some(required) = required {
@@ -820,6 +891,7 @@ impl StructureEditor {
             let invalid = invalid.filter(|_| review.live_create.is_none());
             return self
                 .definition_grid(target, window, cx)
+                .children(self.fill_fields(cx))
                 .children(invalid.as_ref().map(|error| {
                     structure_notice(error, *status_target).render(
                         "definition-validation",
@@ -831,7 +903,7 @@ impl StructureEditor {
                     div().flex().justify_end().child(
                         command(
                             "save-definition",
-                            if review.action == Action::Create && review.live_create.is_none() {
+                            if review.live_create.is_none() {
                                 Glyph::Save
                             } else {
                                 Glyph::ShieldCheck
@@ -841,7 +913,7 @@ impl StructureEditor {
                             } else if review.action == Action::Create {
                                 "Save table"
                             } else {
-                                "Review changes"
+                                "Save columns"
                             },
                         )
                         .primary()

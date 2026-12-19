@@ -25,6 +25,7 @@ impl Direction {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Sort {
     pub column: usize,
     pub direction: Direction,
@@ -52,6 +53,9 @@ enum Kind {
     Boolean,
 }
 
+pub(super) fn numeric(data_type: &str) -> bool {
+    matches!(Kind::from_type(data_type), Kind::ExactNumber | Kind::Float)
+}
 impl Kind {
     fn from_type(data_type: &str) -> Self {
         let stem = data_type.split('(').next().unwrap_or_default().trim_end();
@@ -184,6 +188,19 @@ impl Key {
     }
 }
 
+pub(super) fn compare_cells(kind: &str, a: Cell, b: Cell) -> Ordering {
+    let kind = Kind::from_type(kind);
+    Key::new(kind, a).compare(&Key::new(kind, b), Direction::Ascending)
+}
+pub(super) fn valid_literal(kind: &str, value: &str) -> bool {
+    match Kind::from_type(kind) {
+        Kind::Text => true,
+        Kind::ExactNumber => Decimal::parse(value).is_some(),
+        Kind::Float => value.parse::<f64>().is_ok_and(f64::is_finite),
+        Kind::Boolean => matches!(value, "0" | "1" | "true" | "false"),
+    }
+}
+
 pub(super) fn ordered_indices(
     values: impl IntoIterator<Item = Cell>,
     data_type: &str,
@@ -228,13 +245,19 @@ impl ResultsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.editing.is_some() || self.pending_sort.is_some() || self.total() == 0 {
+        if self.editing.is_some() || self.pending_sort.is_some() {
             return;
         }
-        let Some(data_type) = self.columns.get(column).map(|column| column.data_type) else {
+        if self.columns.get(column).is_none() {
             return;
-        };
-        let next = Sort::next(self.sort.as_ref(), column);
+        }
+        self.bar.reset_inputs();
+        self.bar.extra.clear();
+        self.sort = Sort::next(self.sort.as_ref(), column);
+        self.refresh_order(window, cx);
+    }
+
+    pub(super) fn refresh_order(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(table) = self.owner.table() {
             let Some(owner) = self.workbench.upgrade() else {
                 return;
@@ -247,34 +270,59 @@ impl ResultsView {
                 return;
             };
             let page = self.workspace_page(rows);
-            self.sort = next;
             self.set_object_page(page, cx);
             self.rows_scroll
                 .scroll_to_item_strict(0, ScrollStrategy::Top);
             return;
         }
-        let Some(sort) = next else {
-            self.sort = None;
+        let sorts: Vec<_> = self
+            .sort
+            .iter()
+            .chain(self.bar.extra.iter())
+            .map(|sort| {
+                (
+                    sort.column,
+                    sort.direction,
+                    self.columns[sort.column].data_type,
+                )
+            })
+            .collect();
+        let conditions = self.bar.conditions.clone();
+        let filters = self.filters.clone();
+        if sorts.is_empty() && filters.is_empty() && conditions.is_empty() {
             self.query_order = None;
             self.show_query_page(0, cx);
             return;
-        };
+        }
         let source = self.source.clone();
         self.pending_sort = Some(cx.spawn_in(window, async move |view, cx| {
-            let direction = sort.direction;
-            let order = cx
-                .background_executor()
-                .spawn(async move {
-                    Arc::from(ordered_indices(
-                        (0..source.len()).map(|row| source.cell(row, column)),
-                        data_type,
-                        direction,
-                    ))
-                })
-                .await;
+            let order =
+                cx.background_executor()
+                    .spawn(async move {
+                        let mut selected = (0..source.len())
+                            .filter(|&row| {
+                                filters.iter().all(|(column, filter)| {
+                                    filter.matches(&source.cell(row, *column))
+                                }) && conditions
+                                    .iter()
+                                    .all(|c| c.matches(|i| source.cell(row, i)))
+                            })
+                            .collect::<Vec<_>>();
+                        for (column, direction, data_type) in sorts.into_iter().rev() {
+                            selected = ordered_indices(
+                                selected.iter().map(|&row| source.cell(row, column)),
+                                data_type,
+                                direction,
+                            )
+                            .into_iter()
+                            .map(|position| selected[position])
+                            .collect();
+                        }
+                        Arc::from(selected)
+                    })
+                    .await;
             let _ = view.update_in(cx, |view, _, cx| {
                 view.pending_sort = None;
-                view.sort = Some(sort);
                 view.query_order = Some(order);
                 view.show_query_page(0, cx);
             });

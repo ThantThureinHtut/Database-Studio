@@ -1,9 +1,11 @@
+use super::read::details::{Details, Role};
+use super::server_select::{Literal, preview};
 #[cfg(windows)]
 mod windows_identity;
 
 use super::{
     JOBS, Kind, MAX_OBJECTS,
-    completion::{ColumnList, SchemaColumn, usable_name},
+    completion::{ColumnList, SchemaColumn, attach_links, usable_name},
     read::{
         MAX_RESULT_BYTES, MAX_ROWS, ReadColumn, ReadIssue, ReadResults, StructureColumn, TableRead,
     },
@@ -144,6 +146,77 @@ impl<T: Send + 'static> ReadJob<T> {
 }
 
 impl ReadJob<ReadResults> {
+    pub(super) fn preview(
+        draft: ProfileDraft,
+        identity: FileIdentity,
+        plan: preview::Plan,
+    ) -> Result<Self, ReadIssue> {
+        Self::start(draft, identity, move |db| {
+            db.fixed("BEGIN")?;
+            let quote = |s: &str| format!(r#""{}""#, s.replace('"', r#""""#));
+            let mut tables = Vec::new();
+            for (i, source) in plan.sources.iter().enumerate() {
+                if source
+                    .schema
+                    .as_ref()
+                    .is_some_and(|s| !s.eq_ignore_ascii_case("main"))
+                {
+                    return Err(ReadIssue::Unsupported);
+                }
+                let (columns, _, _) = db.inspect_in_snapshot(&source.name, Kind::Table)?;
+                tables.push(preview::Table {
+                    sql: format!("main.{}", quote(&source.name)),
+                    columns: columns
+                        .into_iter()
+                        .map(|column| {
+                            let name = column.name;
+                            // Keep SQLite's original storage class for the native binary reader.
+                            let mut col = preview::Column::local(
+                                format!("s{i}.{}", quote(&name)),
+                                name,
+                                "Value",
+                            );
+                            col.display.clone_from(&col.raw);
+                            col
+                        })
+                        .collect(),
+                });
+            }
+            let query = plan.build(Engine::Sqlite, &tables, true, "")?;
+            db.authorize(true)?;
+            let mut stmt = db.prepare(&query.sql, sqlite::SQLITE_PREPARE_NO_VTAB)?;
+            if stmt.checked_width(query.params.len() as c_int)? as usize != query.header.len() {
+                return Err(ReadIssue::Unsupported);
+            }
+            for (i, param) in query.params.into_iter().enumerate() {
+                let slot = (i + 1) as c_int;
+                match param {
+                    Literal::Text(text) => stmt.bind_text(slot, text)?,
+                    Literal::Integer(n) => {
+                        // The prepared statement remains owned by this worker.
+                        let code =
+                            unsafe { sqlite::sqlite3_bind_int64(stmt.raw.as_ptr(), slot, *n) };
+                        db.check_code(code)?;
+                    }
+                }
+            }
+            if !plan.count {
+                return db.collect_rows(stmt, query.header);
+            }
+            if !stmt.step()? {
+                return Err(ReadIssue::InvalidQuery);
+            }
+            let count = stmt.integer(0);
+            if count < 0 || stmt.step()? {
+                return Err(ReadIssue::InvalidQuery);
+            }
+            Ok(ReadResults {
+                columns: query.header,
+                rows: vec![vec![Some(count.to_string())]],
+                limited: false,
+            })
+        })
+    }
     pub fn query(
         draft: ProfileDraft,
         identity: FileIdentity,
@@ -153,6 +226,16 @@ impl ReadJob<ReadResults> {
             return Err(ReadIssue::TooLarge);
         }
         Self::start(draft, identity, move |connection| connection.query(&sql))
+    }
+}
+
+impl ReadJob<Details> {
+    pub(super) fn details(
+        draft: ProfileDraft,
+        identity: FileIdentity,
+        name: String,
+    ) -> Result<Self, ReadIssue> {
+        Self::start(draft, identity, move |connection| connection.details(&name))
     }
 }
 
@@ -414,13 +497,90 @@ impl Connection {
         self.read_rows(query)
     }
 
+    fn details(&self, name: &str) -> Result<Details, ReadIssue> {
+        let (columns, _, _) = self.inspect(name, Kind::Table)?;
+        let mut details = Details::default();
+        let mut key = Vec::new();
+        for column in columns {
+            let role = if column.primary_key > 0 {
+                key.push((column.primary_key, column.name.clone()));
+                Role::Primary
+            } else if !column.nullable {
+                Role::Required
+            } else {
+                Role::Column
+            };
+            let mut hint = column.data_type;
+            if let Some(value) = column.default_value {
+                hint.push_str(" = ");
+                hint.push_str(&value);
+                details.push(Role::Default, column.name.clone(), value)?;
+            }
+            details.push(role, column.name, hint)?;
+        }
+        if !key.is_empty() {
+            key.sort();
+            details.push(
+                Role::Key,
+                "Primary key".into(),
+                format!(
+                    "({})",
+                    key.into_iter()
+                        .map(|(_, n)| n)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            )?;
+        }
+        for (role, query) in [
+            (
+                Role::Foreign,
+                r#"SELECT 'Foreign key #' || (id+1), '(' || group_concat("from", ', ') || ') → ' || "table" || ' (' || group_concat(coalesce("to",'primary key'), ', ') || ')' FROM (SELECT * FROM pragma_foreign_key_list(?1,'main') ORDER BY id,seq) GROUP BY id LIMIT 513"#,
+            ),
+            (
+                Role::Index,
+                r#"SELECT i.name, '(' || coalesce((SELECT group_concat(coalesce(x.name,'expression'), ', ') FROM pragma_index_info(i.name,'main') AS x),'') || ')' || CASE WHEN i."unique" THEN ' UNIQUE' ELSE '' END FROM pragma_index_list(?1,'main') i ORDER BY i.name LIMIT 513"#,
+            ),
+        ] {
+            let mut lookup = self.prepare(query, 0)?;
+            lookup.bind_text(1, name)?;
+            while lookup.step()? {
+                details.push(
+                    role,
+                    lookup.text(0).ok_or(ReadIssue::Unavailable)?,
+                    lookup.text(1).ok_or(ReadIssue::Unavailable)?,
+                )?;
+            }
+        }
+        Ok(details)
+    }
+
     fn table(&self, name: &str, kind: Kind) -> Result<TableRead, ReadIssue> {
+        let (columns, table_query, ddl) = self.inspect(name, kind)?;
+        self.authorize(true)?;
+        let data = self.read_rows(&table_query);
+        Ok(TableRead { data, columns, ddl })
+    }
+
+    fn inspect(
+        &self,
+        name: &str,
+        kind: Kind,
+    ) -> Result<(Vec<StructureColumn>, String, Option<String>), ReadIssue> {
         // Both results belong to one snapshot, even if an external writer
         // changes the schema while DataStudio reads. Closing ends the read lease.
         self.fixed("BEGIN")?;
+        self.inspect_in_snapshot(name, kind)
+    }
+
+    fn inspect_in_snapshot(
+        &self,
+        name: &str,
+        kind: Kind,
+    ) -> Result<(Vec<StructureColumn>, String, Option<String>), ReadIssue> {
         let expected = kind.names().0.to_ascii_lowercase();
         let mut identity = self.prepare(
-            "SELECT type FROM main.sqlite_schema WHERE name = ?1 COLLATE BINARY AND type = ?2",
+            "SELECT CASE WHEN length(CAST(sql AS BLOB)) <= 65536 THEN sql END FROM main.sqlite_schema WHERE name = ?1 COLLATE BINARY AND type = ?2",
             0,
         )?;
         identity.bind_text(1, name)?;
@@ -428,6 +588,7 @@ impl Connection {
         if !identity.step()? {
             return Err(ReadIssue::MissingObject);
         }
+        let ddl = identity.text(0);
         drop(identity);
 
         let quoted_name = format!("\"{}\"", name.replace('"', "\"\""));
@@ -438,10 +599,7 @@ impl Connection {
         self.prepare(&table_query, sqlite::SQLITE_PREPARE_NO_VTAB)?
             .read_width()?;
         self.authorize(false)?;
-        let columns = self.structure(name, kind)?;
-        self.authorize(true)?;
-        let data = self.read_rows(&table_query);
-        Ok(TableRead { data, columns })
+        Ok((self.structure(name, kind)?, table_query, ddl))
     }
 
     fn completion_columns(&self) -> Result<Vec<SchemaColumn>, ReadIssue> {
@@ -500,7 +658,114 @@ impl Connection {
                 }
             }
         }
-        Ok(columns.finish())
+        let mut columns = columns.finish();
+        self.authorize(false)?;
+        // Resolve metadata only against the visible names prepared with NO_VTAB above.
+        let mut visible = std::collections::HashMap::new();
+        for (i, col) in columns.iter().enumerate() {
+            visible.insert(
+                (
+                    col.relation.to_ascii_lowercase(),
+                    col.name.to_ascii_lowercase(),
+                ),
+                i,
+            );
+        }
+        let mut primary = std::collections::BTreeMap::new();
+        let mut pk_count = 0;
+        let mut pk = self.prepare(
+            r#"SELECT s.name,x.name,x.pk FROM main.sqlite_schema s
+          JOIN pragma_table_xinfo(s.name,'main') x
+          WHERE s.type='table' AND upper(substr(s.sql,1,14)) <> 'CREATE VIRTUAL'
+          AND s.name NOT GLOB 'sqlite_*' AND x.pk>0 LIMIT 4097"#,
+            0,
+        )?;
+        while pk.step()? {
+            pk_count += 1;
+            if let (Some(t), Some(c)) = (pk.text(0), pk.text(1)) {
+                let t = t.to_ascii_lowercase();
+                if let Some(&i) = visible.get(&(t.clone(), c.to_ascii_lowercase())) {
+                    columns[i].primary = true;
+                    primary.insert((t, pk.integer(2)), i);
+                }
+            }
+        }
+        drop(pk);
+        let mut keys = self.prepare(
+            r#"SELECT s.name, f."from",f."table",f."to",f.id,f.seq+1,
+            count(*) OVER (PARTITION BY s.name,f.id),
+            CASE WHEN c."notnull" OR (c.pk=1 AND upper(c.type)='INTEGER' AND NOT EXISTS
+              (SELECT 1 FROM pragma_index_list(s.name,'main') WHERE origin='pk')) THEN 0 ELSE 1 END +
+            CASE WHEN (c.pk=1 AND upper(c.type)='INTEGER' AND NOT EXISTS
+              (SELECT 1 FROM pragma_index_list(s.name,'main') WHERE origin='pk'))
+              OR EXISTS (SELECT 1 FROM pragma_index_list(s.name,'main') u
+                WHERE u."unique"=1 AND u.partial=0 AND NOT EXISTS (
+                  SELECT 1 FROM pragma_index_info(u.name,'main') z WHERE NOT EXISTS (
+                    SELECT 1 FROM pragma_foreign_key_list(s.name,'main') v
+                    WHERE v.id=f.id AND v."from"=z.name COLLATE NOCASE)))
+            THEN 2 ELSE 0 END
+            FROM main.sqlite_schema AS s JOIN pragma_foreign_key_list(s.name,'main') AS f
+            JOIN pragma_table_xinfo(s.name,'main') c ON c.name=f."from" COLLATE NOCASE
+            WHERE s.type='table' AND upper(substr(s.sql,1,14)) <> 'CREATE VIRTUAL'
+            AND instr(upper(s.sql),'REFERENCES')>0 ORDER BY s.name,f.id,f.seq LIMIT 513"#,
+            0,
+        )?;
+        let mut links = vec![];
+        let mut incomplete = pk_count > 4096;
+        let mut implicit = HashSet::new();
+        let mut count = 0;
+        while keys.step()? {
+            count += 1;
+            let (Some(t), Some(c), Some(parent)) = (keys.text(0), keys.text(1), keys.text(2))
+            else {
+                incomplete = true;
+                continue;
+            };
+            let parent = parent.to_ascii_lowercase();
+            let pos = keys.integer(5);
+            let width = keys.integer(6);
+            let explicit = keys.text(3);
+            let target = match &explicit {
+                Some(k) => visible.get(&(parent, k.to_ascii_lowercase())),
+                None if !primary.contains_key(&(parent.clone(), width + 1)) => {
+                    primary.get(&(parent, pos))
+                }
+                None => None,
+            };
+            if let (Some(&i), Some(&j)) = (
+                visible.get(&(t.to_ascii_lowercase(), c.to_ascii_lowercase())),
+                target,
+            ) {
+                if explicit.is_none() {
+                    implicit.insert(i);
+                }
+                links.push((
+                    "main".into(),
+                    t,
+                    columns[i].name.clone(),
+                    "main".into(),
+                    columns[j].relation.clone(),
+                    columns[j].name.clone(),
+                    format!("Foreign key #{}", keys.integer(4) + 1),
+                    pos as i32,
+                    width as i32,
+                    keys.integer(7) as i32,
+                ));
+            } else {
+                incomplete = true;
+            }
+        }
+        if (incomplete || count > 512)
+            && let Some(first) = columns.first_mut()
+        {
+            first.incomplete = true;
+        }
+        let mut columns = attach_links(columns, Some(links));
+        // SQLite completion continues to require an explicitly named parent column.
+        for i in implicit {
+            columns[i].references = None;
+        }
+        Ok(columns)
     }
 
     fn structure(&self, name: &str, kind: Kind) -> Result<Vec<StructureColumn>, ReadIssue> {
@@ -557,13 +822,23 @@ impl Connection {
     }
 
     fn read_rows(&self, query: &str) -> Result<ReadResults, ReadIssue> {
-        let mut statement = self.prepare(query, sqlite::SQLITE_PREPARE_NO_VTAB)?;
+        let statement = self.prepare(query, sqlite::SQLITE_PREPARE_NO_VTAB)?;
         let count = statement.read_width()?;
-        let mut columns = (0..count)
+        let columns = (0..count)
             .map(|index| statement.column(index))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut rows = Vec::new();
+        self.collect_rows(statement, columns)
+    }
+
+    fn collect_rows(
+        &self,
+        mut statement: Statement<'_>,
+        mut columns: Vec<ReadColumn>,
+    ) -> Result<ReadResults, ReadIssue> {
+        let mut rows = Vec::with_capacity(MAX_ROWS);
         let mut limited = false;
+        let row_overhead =
+            size_of::<Vec<Option<String>>>() + columns.len() * size_of::<Option<String>>();
         let mut used_bytes = columns
             .iter()
             .map(|column| column.name.len())
@@ -573,35 +848,33 @@ impl Connection {
                 limited = true;
                 break;
             }
-            let mut row = Vec::with_capacity(count as usize);
-            used_bytes += size_of::<Vec<Option<String>>>();
-            for (index, column) in columns.iter_mut().enumerate() {
-                let index = index as c_int;
-                if column.data_type == "Value" {
-                    column.data_type = statement.value_type(index);
-                }
-                used_bytes += size_of::<Option<String>>();
-                let value = match statement.type_code(index) {
-                    sqlite::SQLITE_NULL => None,
-                    sqlite::SQLITE_BLOB => {
-                        let budget = MAX_RESULT_BYTES.saturating_sub(used_bytes);
-                        let Some(value) = statement.blob(index, budget) else {
-                            limited = true;
-                            break 'rows;
-                        };
-                        Some(value)
-                    }
-                    _ => Some(statement.text(index).ok_or(ReadIssue::Unavailable)?),
-                };
-                used_bytes += value.as_ref().map_or(0, String::len);
-                if used_bytes > MAX_RESULT_BYTES {
-                    break;
-                }
-                row.push(value);
-            }
+            used_bytes += row_overhead;
             if used_bytes > MAX_RESULT_BYTES {
                 limited = true;
                 break;
+            }
+            let mut row = Vec::with_capacity(columns.len());
+            for (index, column) in columns.iter_mut().enumerate() {
+                let index = index as c_int;
+                let kind = statement.type_code(index);
+                if column.data_type == "Value" {
+                    column.data_type = Statement::value_type(kind);
+                }
+                let remaining = MAX_RESULT_BYTES - used_bytes;
+                let value = match kind {
+                    sqlite::SQLITE_NULL => {
+                        row.push(None);
+                        continue;
+                    }
+                    sqlite::SQLITE_BLOB => statement.blob(index, remaining),
+                    _ => statement.read_text(index, remaining)?,
+                };
+                let Some(value) = value else {
+                    limited = true;
+                    break 'rows;
+                };
+                used_bytes += value.len();
+                row.push(Some(value));
             }
             rows.push(row);
         }
@@ -652,13 +925,16 @@ impl Statement<'_> {
     }
 
     fn read_width(&self) -> Result<c_int, ReadIssue> {
+        self.checked_width(0)
+    }
+    fn checked_width(&self, parameters: c_int) -> Result<c_int, ReadIssue> {
         let raw = self.raw.as_ptr();
         // Preparation has finished and the statement reports its result shape.
         unsafe {
             let count = sqlite::sqlite3_column_count(raw);
             if sqlite::sqlite3_stmt_readonly(raw) != 1
                 || sqlite::sqlite3_stmt_isexplain(raw) != 0
-                || sqlite::sqlite3_bind_parameter_count(raw) != 0
+                || sqlite::sqlite3_bind_parameter_count(raw) != parameters
                 || count == 0
             {
                 return Err(ReadIssue::Unsupported);
@@ -695,8 +971,8 @@ impl Statement<'_> {
         unsafe { sqlite::sqlite3_column_type(self.raw.as_ptr(), index) }
     }
 
-    fn value_type(&self, index: c_int) -> &'static str {
-        match self.type_code(index) {
+    fn value_type(kind: c_int) -> &'static str {
+        match kind {
             sqlite::SQLITE_INTEGER => "INTEGER",
             sqlite::SQLITE_FLOAT => "REAL",
             sqlite::SQLITE_TEXT => "TEXT",
@@ -714,16 +990,44 @@ impl Statement<'_> {
         if self.type_code(index) == sqlite::SQLITE_NULL {
             return None;
         }
+        self.read_text(index, usize::MAX).ok().flatten()
+    }
+
+    // Only for a non-null column. None means it cannot fit on this page.
+    fn read_text(&self, index: c_int, budget: usize) -> Result<Option<String>, ReadIssue> {
         let raw = self.raw.as_ptr();
-        // Copy SQLite's bytes before the next step or type conversion.
-        unsafe {
+        // Finish copying before stepping the statement or converting another value.
+        let bytes = unsafe {
             let text = sqlite::sqlite3_column_text(raw, index);
-            let length = sqlite::sqlite3_column_bytes(raw, index) as usize;
-            (!text.is_null()).then(|| {
-                let bytes = std::slice::from_raw_parts(text, length);
-                String::from_utf8_lossy(bytes).into_owned()
-            })
+            if text.is_null() {
+                return Err(ReadIssue::Unavailable);
+            }
+            let len = sqlite::sqlite3_column_bytes(raw, index) as usize;
+            if len > budget {
+                return Ok(None);
+            }
+            std::slice::from_raw_parts(text, len)
+        };
+        if let Ok(valid) = std::str::from_utf8(bytes) {
+            return Ok(Some(valid.to_owned()));
         }
+        // Replacement characters can take more space than malformed input bytes.
+        let mut text = String::with_capacity(bytes.len());
+        for chunk in bytes.utf8_chunks() {
+            let replace = !chunk.invalid().is_empty();
+            if text.len()
+                + chunk.valid().len()
+                + usize::from(replace) * char::REPLACEMENT_CHARACTER.len_utf8()
+                > budget
+            {
+                return Ok(None);
+            }
+            text.push_str(chunk.valid());
+            if replace {
+                text.push(char::REPLACEMENT_CHARACTER);
+            }
+        }
+        Ok(Some(text))
     }
 
     fn blob(&self, index: c_int, budget: usize) -> Option<String> {
@@ -1020,10 +1324,86 @@ mod tests {
     }
 
     #[test]
+    fn completions_use_only_single_explicit_foreign_keys() {
+        let f = Fixture::create(
+            "CREATE TABLE p(id INTEGER PRIMARY KEY,a,b,UNIQUE(a,b));CREATE TABLE c(x REFERENCES p(id),y,z,w REFERENCES p,FOREIGN KEY(y,z) REFERENCES p(a,b));",
+        );
+        let cols = f.open(Arc::default()).completion_columns().unwrap();
+        let refs = cols
+            .iter()
+            .filter_map(|c| c.references.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(refs, vec![&("p".to_string(), "id".to_string())]);
+    }
+
+    #[test]
+    fn diagram_distinguishes_nullable_unique_and_partial_indexes() {
+        let f = Fixture::create("CREATE TABLE p(id INTEGER PRIMARY KEY);
+            CREATE TABLE c(x NOT NULL UNIQUE REFERENCES p(id),y REFERENCES p(id),z REFERENCES p(id));
+            CREATE UNIQUE INDEX partial ON c(y) WHERE y>0;
+            CREATE TABLE d(id INTEGER PRIMARY KEY REFERENCES p(id));");
+        let cols = f.open(Arc::default()).completion_columns().unwrap();
+        let flags = |name| {
+            let k = &cols
+                .iter()
+                .find(|c| c.name == name && c.relation != "p")
+                .unwrap()
+                .keys[0];
+            (k.optional, k.unique)
+        };
+        assert_eq!(flags("x"), (false, true));
+        assert_eq!(flags("y"), (true, false));
+        assert_eq!(flags("z"), (true, false));
+        assert_eq!(flags("id"), (false, true));
+    }
+
+    #[test]
+    fn diagram_matches_ordered_implicit_and_named_keys_without_inferring_lookalikes() {
+        let f = Fixture::create(
+            "CREATE TABLE Parent(a,b,PRIMARY KEY(b,a)); CREATE TABLE child(a,b,parent_id, FOREIGN KEY(a,b) REFERENCES parent, FOREIGN KEY(b,a) REFERENCES Parent(a,b)); CREATE TABLE unrelated(parent_id);",
+        );
+        let cols = f.open(Arc::default()).completion_columns().unwrap();
+        let keys = cols.iter().flat_map(|c| &c.keys).collect::<Vec<_>>();
+        assert_eq!(keys.len(), 2);
+        assert!(keys.iter().all(|key| {
+            key.pairs.len() == 2
+                && key
+                    .pairs
+                    .iter()
+                    .all(|&(i, j)| cols[i].relation == "child" && cols[j].primary)
+        }));
+        assert!(
+            keys.iter()
+                .any(|key| cols[key.pairs[0].0].name == "a" && cols[key.pairs[0].1].name == "b")
+        );
+    }
+
+    #[test]
+    fn sqlite_table_details_preserve_composite_key_order_and_link_targets() {
+        let f = Fixture::create(
+            "CREATE TABLE parent(a,b,PRIMARY KEY(b,a));CREATE TABLE child(a,b,label TEXT NOT NULL DEFAULT 'new', PRIMARY KEY(b,a), FOREIGN KEY(b,a) REFERENCES parent(b,a));CREATE UNIQUE INDEX by_label ON child(label);",
+        );
+        let details = f.open(Arc::default()).details("child").unwrap();
+        let find = |role| details.items.iter().find(|x| x.role == role).unwrap();
+        assert_eq!(find(Role::Key).hint, "(b, a)");
+        assert_eq!(find(Role::Foreign).hint, "(b, a) → parent (b, a)");
+        assert_eq!(find(Role::Required).hint, "TEXT = 'new'");
+        assert_eq!(find(Role::Default).name, "label");
+        assert!(
+            details
+                .items
+                .iter()
+                .any(|item| item.name == "by_label" && item.hint == "(label) UNIQUE")
+        );
+        assert!(f.open(Arc::default()).details("child' OR 1=1").is_err());
+    }
+
+    #[test]
     fn sqlite_live_read_retrieves_true_values_and_structure() {
         let fixture = sample();
         let db = fixture.open(Arc::default());
         let table = db.table("Records \"Raw\"", Kind::Table).unwrap();
+        assert!(table.ddl.as_deref().unwrap().contains("CREATE TABLE"));
         assert_eq!(table.columns[0].name, "id");
         assert_eq!(table.columns[0].primary_key, 1);
         assert!(!table.columns[0].nullable);
@@ -1145,6 +1525,58 @@ mod tests {
         let row = &result.rows[0];
         assert_eq!(row[1].as_deref(), Some(digits.as_str()));
         assert_eq!(row[0], Some(format!("X'{digits}'")));
+    }
+
+    #[test]
+    fn text_budget_includes_utf8_replacement_and_preserves_embedded_nul() {
+        let fixture = Fixture::create(
+            "CREATE TABLE names(value TEXT); INSERT INTO names VALUES(CAST(X'6100FF' AS TEXT));",
+        );
+        let db = fixture.open(Arc::default());
+        let mut statement = db.prepare("SELECT value FROM names", 0).unwrap();
+        assert!(statement.step().unwrap());
+        assert_eq!(statement.read_text(0, 4).unwrap(), None);
+        assert_eq!(statement.read_text(0, 5).unwrap().as_deref(), Some("a\0�"));
+    }
+
+    #[test]
+    #[ignore = "manual release timing, synthetic million-row SQLite table"]
+    fn time_sqlite_first_page() {
+        let fixture = Fixture::create(
+            "CREATE TABLE records(id INTEGER PRIMARY KEY, label TEXT);
+             WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i < 1000000)
+             INSERT INTO records SELECT i, 'sample-' || i FROM seq;
+             CREATE TABLE wide(value TEXT);
+             INSERT INTO wide SELECT printf('%08192d', id) FROM records LIMIT 300;",
+        );
+        let db = fixture.open(Arc::default());
+        for (label, sql) in [
+            ("million-row", "SELECT id,label FROM records ORDER BY id"),
+            ("wide-text", "SELECT value FROM wide"),
+        ] {
+            let mut times = Vec::new();
+            for trial in 0..35 {
+                let start = std::time::Instant::now();
+                let page = db.query(sql).unwrap();
+                let elapsed = start.elapsed();
+                assert!(page.limited);
+                if label == "million-row" {
+                    assert_eq!(page.rows.len(), MAX_ROWS);
+                } else {
+                    assert_eq!(page.rows.len(), 254);
+                }
+                std::hint::black_box(page);
+                if trial >= 5 {
+                    times.push(elapsed);
+                }
+            }
+            times.sort_unstable();
+            println!(
+                "{label}: 30 warm reads, median {:?}, p95 {:?}",
+                (times[14] + times[15]) / 2,
+                times[28]
+            );
+        }
     }
 
     #[test]

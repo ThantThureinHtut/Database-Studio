@@ -20,6 +20,22 @@ Fork the repository, clone your fork, and create a branch for your change. Insta
 
 Open **Try sample data** on first launch. The [project guide](docs/project-guide.md#find-code-and-checks) maps each feature to its source and tests. Read the [project rules](AGENTS.md) before editing. The [native CI workflow](.github/workflows/native-check.yml) gives the build steps used on each platform.
 
+## Where code belongs
+
+Keep the [Cargo layout](https://doc.rust-lang.org/cargo/guide/project-layout.html). Pick the closest existing feature in the [task map](docs/project-guide.md#find-code-and-checks).
+
+| Change | Owner under `src/desktop/` |
+| --- | --- |
+| Native app startup and menus | `mod.rs` |
+| Window layout, actions and keyboard hints | `workbench.rs`, `workbench/panes.rs`, `workbench/commands.rs` |
+| SQL input, history, output, grid and visible cells | `workbench/query/`, `workbench/results.rs`, `workbench/results/viewport.rs` |
+| Connection, driver and database rules | `profile.rs`, `live_catalog.rs` and the matching `live_catalog/` adapter |
+| Local examples and standalone tools | `demo/` and `tools/` |
+
+Use Rust names such as `query_source` for functions and `QuerySource` for types. Keep one feature entry point and extract a child module for a distinct responsibility. Share a helper when two callers enforce the same rule. Keep tests next to that rule. Put end-to-end fixtures in `tests/` and generated files under `target/`. Preserve saved identifiers and paths during refactors.
+
+Follow the [shared UI checklist](docs/desktop-workbench.md#shared-ui-and-interaction-standard). Test both a working action and an unavailable or denied action. Run `make bench` for grid or fetch changes.
+
 ## Test your change
 
 For a Rust change, run `make check`, which checks formatting, runs Clippy and executes the tests. Without Make, run the same checks directly from the repository root.

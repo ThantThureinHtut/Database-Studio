@@ -13,10 +13,7 @@ use gpui_kit::*;
 impl ConnectionEditor {
     pub(super) fn limits_content(&self, compact: bool, cx: &Context<Self>) -> Div {
         let specs = driver_limits::specs(self.draft.engine);
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
+        Self::settings_group("Driver limits", cx)
             .child(
                 Label::new("Limits for this offline demo profile.")
                     .text_size(px(12.))
@@ -26,6 +23,8 @@ impl ConnectionEditor {
                 div()
                     .flex()
                     .flex_col()
+                    .rounded(px(6.))
+                    .overflow_hidden()
                     .border_1()
                     .border_color(cx.theme().border)
                     .when(!compact, |table| {
@@ -154,9 +153,9 @@ impl ConnectionEditor {
                             .items_start()
                             .child(div().w(px(240.)).max_w_full().child(self.field(field, cx)))
                             .child(
-                                Button::new("reset-limit")
-                                    .small()
-                                    .label("Reset to default")
+                                crate::desktop::dialog::action_button("reset-limit")
+                                    .label("Reset")
+                                    .accessibility_label("Reset to default")
                                     .disabled(raw.is_empty())
                                     .on_click(cx.listener(move |editor, _, window, cx| {
                                         editor.draft.set(field, String::new());

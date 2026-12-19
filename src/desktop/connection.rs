@@ -1,5 +1,7 @@
 mod catalog_view;
 mod limits_view;
+mod report;
+use report::{ConnectionCheck, Failure};
 
 use super::{
     chrome::{CONTROL_HEIGHT, EngineIcon, UI_TEXT, choice_surface, command, surface_button},
@@ -12,11 +14,10 @@ use super::profile::{
     Engine, Environment, Field, Issue, KeepAliveInterval, ProfileDraft, Section, TransactionMode,
     TransportError,
 };
-use super::status::{Notice, State as Status, Target as StatusTarget};
 use catalog_view::CatalogView;
 use gpui_kit::component::{
     ActiveTheme, Disableable, FocusableExt, Icon, IndexPath, Selectable, Sizable,
-    button::{Button, ButtonVariants},
+    button::{Button, ButtonCustomVariant, ButtonVariants},
     input::{Input, InputContentType, InputEvent, InputState},
     label::Label,
     select::{Select, SelectEvent, SelectState},
@@ -24,13 +25,16 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 use gpui_kit::{assets::IconName, prelude::FluentBuilder};
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 const LABEL_WIDTH: f32 = 138.;
 const MIN_FIELD_WIDTH: f32 = 180.;
 const ENGINE_RAIL_WIDTH: f32 = 224.;
-const ENGINE_ROW_HEIGHT: f32 = 34.;
-const MAX_DIALOG_SIZE: Size<Pixels> = size(px(880.), px(504.));
+const ENGINE_ROW_HEIGHT: f32 = 36.;
+const MAX_DIALOG_SIZE: Size<Pixels> = size(px(896.), px(584.));
 const DIALOG_VERTICAL_MARGIN: Pixels = px(26.);
 const MIN_RAIL_WIDTH: Pixels = px(680.);
 const MIN_RAIL_HEIGHT: Pixels = px(360.);
@@ -53,13 +57,6 @@ enum FileChoice {
     Sqlite,
     SampleCa,
     Workspace,
-}
-
-enum ConnectionCheck {
-    Running { _task: Task<()> },
-    Passed,
-    Failed(&'static str),
-    Canceled,
 }
 
 type Engines = SelectState<Vec<Engine>>;
@@ -108,6 +105,9 @@ impl ConnectionEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // Opening a new connection dialog never carries a previous SQL write grant.
+        let mut draft = draft;
+        draft.reviewed_sql = false;
         let selected = Engine::ALL
             .iter()
             .position(|engine| *engine == draft.engine);
@@ -327,6 +327,7 @@ impl ConnectionEditor {
             Err(issue) => return self.show_issue(issue, window, cx),
         };
         self.issue = None;
+        let started = Instant::now();
         let revision = self.check_revision;
         if profile.live {
             let credentials = Credentials::new(
@@ -336,31 +337,31 @@ impl ConnectionEditor {
             self.check = Some(match Probe::start(profile, credentials) {
                 Ok(probe) => ConnectionCheck::Running {
                     _task: cx.spawn_in(window, async move |editor, cx| {
-                        let result = probe.finish().await.map_err(|issue| issue.message());
+                        let result = probe.finish().await.map_err(Failure::from);
                         let _ = editor.update_in(cx, |editor, _, cx| {
-                            editor.complete_check(revision, result, cx);
+                            editor.complete_check(revision, result, started, cx);
                         });
                     }),
                 },
-                Err(issue) => ConnectionCheck::Failed(issue.message()),
+                Err(issue) => ConnectionCheck::Finished(Err(issue.into()), started.elapsed()),
             });
         } else if self.section == Section::Transport && profile.engine.network_endpoint().is_some()
         {
             let result = self
                 .draft
                 .transport_fixture(self.transport_fixture)
-                .map_err(|issue| issue.message());
+                .map_err(Failure::from);
             let timer = cx.background_executor().timer(Duration::from_secs(3));
             self.check = Some(ConnectionCheck::Running {
                 _task: cx.spawn_in(window, async move |editor, cx| {
                     timer.await;
                     let _ = editor.update_in(cx, |editor, _, cx| {
-                        editor.complete_check(revision, result, cx);
+                        editor.complete_check(revision, result, started, cx);
                     });
                 }),
             });
         } else {
-            self.check = Some(ConnectionCheck::Passed);
+            self.check = Some(ConnectionCheck::Finished(Ok(()), started.elapsed()));
         }
         cx.notify();
     }
@@ -372,14 +373,12 @@ impl ConnectionEditor {
     fn complete_check(
         &mut self,
         revision: u64,
-        result: Result<(), &'static str>,
+        result: Result<(), Failure>,
+        started: Instant,
         cx: &mut Context<Self>,
     ) {
         if self.check_revision == revision && self.check_running() {
-            self.check = Some(match result {
-                Ok(()) => ConnectionCheck::Passed,
-                Err(message) => ConnectionCheck::Failed(message),
-            });
+            self.check = Some(ConnectionCheck::Finished(result, started.elapsed()));
             cx.notify();
         }
     }
@@ -596,10 +595,9 @@ impl ConnectionEditor {
                         ))
                         .when(self.folder.is_none(), |row| {
                             row.child(
-                                Button::new("choose-workspace-folder")
-                                    .label("Choose folder…")
-                                    .small()
-                                    .h(px(CONTROL_HEIGHT))
+                                crate::desktop::dialog::action_button("choose-workspace-folder")
+                                    .label("Browse…")
+                                    .accessibility_label("Choose folder")
                                     .flex_shrink_0()
                                     .disabled(
                                         self.file_picker.is_some() || self.folder_task.is_some(),
@@ -693,6 +691,48 @@ impl ConnectionEditor {
             )
     }
 
+    fn segments(cx: &App) -> Div {
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(6.))
+            .bg(cx.theme().secondary)
+    }
+
+    fn segment(button: Button, label: &'static str, active: bool, cx: &App) -> Button {
+        let theme = cx.theme();
+        button
+            .small()
+            .h(px(26.))
+            .min_w(px(72.))
+            .px(px(10.))
+            .rounded(px(4.))
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .color(if active {
+                        theme.button_active
+                    } else {
+                        theme.transparent
+                    })
+                    .foreground(if active {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .hover(if active {
+                        theme.button_active
+                    } else {
+                        theme.button_hover
+                    })
+                    .active(theme.button_active),
+            )
+            .label(label)
+            .selected(active)
+            .toggled(active)
+    }
+
     fn toggle(
         id: &'static str,
         labels: [&'static str; 2],
@@ -700,73 +740,78 @@ impl ConnectionEditor {
         set: fn(&mut ProfileDraft, bool),
         cx: &Context<Self>,
     ) -> Div {
-        div().flex().items_start().child(
-            div()
-                .flex()
-                .gap_1()
-                .p(px(2.))
-                .rounded(px(5.))
-                .bg(cx.theme().sidebar)
-                .children(labels.into_iter().enumerate().map(|(index, label)| {
-                    let active = (index == 1) == current;
-                    Button::new((id, index))
-                        .small()
-                        .h(px(26.))
-                        .ghost()
-                        .label(label)
-                        .selected(active)
-                        .toggled(active)
-                        .when(active, |button| button.bg(cx.theme().tab_active))
-                        .on_click(cx.listener(move |editor, _, _, cx| {
-                            if !active {
-                                set(&mut editor.draft, index == 1);
-                                editor.invalidate(cx);
-                            }
-                        }))
-                })),
-        )
+        div()
+            .flex()
+            .items_start()
+            .child(
+                Self::segments(cx).children(labels.into_iter().enumerate().map(
+                    |(index, label)| {
+                        let active = (index == 1) == current;
+                        Self::segment(Button::new((id, index)), label, active, cx).on_click(
+                            cx.listener(move |editor, _, _, cx| {
+                                if !active {
+                                    set(&mut editor.draft, index == 1);
+                                    editor.invalidate(cx);
+                                }
+                            }),
+                        )
+                    },
+                )),
+            )
     }
 
     fn endpoint(&self, compact: bool, cx: &Context<Self>) -> Div {
-        let mut fields = div().flex().flex_col().gap_2();
+        let mut fields = div()
+            .flex()
+            .flex_col()
+            .gap(px(if self.draft.live { 8. } else { 10. }));
 
         fields = fields.child(Self::row(
             "Connection mode",
             div()
                 .flex()
-                .gap_2()
-                .children([("Demo", false), ("Live", true)].map(|(label, live)| {
-                    Button::new(("connection-mode", usize::from(live)))
-                        .small()
-                        .label(label)
-                        .toggled(live == self.draft.live)
-                        .when(live == self.draft.live, |button| button.primary())
-                        .on_click(cx.listener(move |editor, _, window, cx| {
-                            if editor.draft.live == live {
-                                return;
-                            }
-                            editor.draft.live = live;
-                            editor.draft.live_create = false;
-                            editor.draft.ssh = false;
-                            editor.draft.url_mode = false;
-                            editor
-                                .password
-                                .update(cx, |input, cx| input.set_value("", window, cx));
-                            editor.inputs[Field::User as usize]
-                                .update(cx, |input, cx| input.set_value("", window, cx));
-                            editor.draft.set(Field::User, String::new());
-                            if live
-                                && editor.draft.engine == Engine::Sqlite
-                                && !std::path::Path::new(editor.draft.value(Field::File))
-                                    .is_absolute()
-                            {
-                                editor.draft.set(Field::File, String::new());
-                                editor.sync_input(Field::File, window, cx);
-                            }
-                            editor.section = Section::Endpoint;
-                            editor.invalidate(cx);
-                        }))
-                })),
+                .items_start()
+                .child(
+                    Self::segments(cx).children([("Demo", false), ("Live", true)].map(
+                        |(label, live)| {
+                            Self::segment(
+                                Button::new(("connection-mode", usize::from(live))),
+                                label,
+                                live == self.draft.live,
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                move |editor, _, window, cx| {
+                                    if editor.draft.live == live {
+                                        return;
+                                    }
+                                    editor.draft.live = live;
+                                    editor.draft.live_create = false;
+                                    editor.draft.reviewed_sql = false;
+                                    editor.draft.reviewed_edits = false;
+                                    editor.draft.ssh = false;
+                                    editor.draft.url_mode = false;
+                                    editor
+                                        .password
+                                        .update(cx, |input, cx| input.set_value("", window, cx));
+                                    editor.inputs[Field::User as usize]
+                                        .update(cx, |input, cx| input.set_value("", window, cx));
+                                    editor.draft.set(Field::User, String::new());
+                                    if live
+                                        && editor.draft.engine == Engine::Sqlite
+                                        && !std::path::Path::new(editor.draft.value(Field::File))
+                                            .is_absolute()
+                                    {
+                                        editor.draft.set(Field::File, String::new());
+                                        editor.sync_input(Field::File, window, cx);
+                                    }
+                                    editor.section = Section::Endpoint;
+                                    editor.invalidate(cx);
+                                },
+                            ))
+                        },
+                    )),
+                ),
         ));
 
         if self.draft.live {
@@ -779,6 +824,8 @@ impl ConnectionEditor {
                     production,
                     |draft, production| {
                         draft.live_create = false;
+                        draft.reviewed_sql = false;
+                        draft.reviewed_edits = false;
                         draft.session.environment = if production {
                             Environment::Production
                         } else {
@@ -790,19 +837,46 @@ impl ConnectionEditor {
             ));
             if !production && self.draft.supports_live_creation() {
                 fields = fields.child(Self::row(
-                    "Access for this connection",
+                    "Create objects",
                     Self::toggle(
                         "live-create-access",
-                        ["Read only", "Reviewed CREATE"],
+                        ["Blocked", "Reviewed CREATE"],
                         self.draft.allows_live_creation(),
                         |draft, allow| {
                             draft.live_create = allow;
-                            draft.session.local_read_only = !allow;
+                            draft.reviewed_edits = false;
+                            draft.session.local_read_only = !(allow || draft.reviewed_sql);
+                        },
+                        cx,
+                    ),
+                ));
+                fields = fields.child(Self::row(
+                    "SQL row changes",
+                    Self::toggle(
+                        "review-sql-changes",
+                        ["Blocked", "Review each"],
+                        self.draft.allows_sql_changes(),
+                        |draft, allow| {
+                            draft.reviewed_sql = allow;
+                            draft.session.local_read_only = !(allow || draft.live_create);
                         },
                         cx,
                     ),
                 ));
             }
+        }
+
+        if self.draft.engine == Engine::Sqlite && self.draft.allows_live_creation() {
+            fields = fields.child(Self::row(
+                "Assistant edits",
+                Self::toggle(
+                    "assistant-edits",
+                    ["Blocked", "Review each"],
+                    self.draft.reviewed_edits,
+                    |draft, permit| draft.reviewed_edits = permit,
+                    cx,
+                ),
+            ));
         }
 
         if let Some(network) = self.draft.engine.network_endpoint() {
@@ -846,7 +920,13 @@ impl ConnectionEditor {
                             .items_start()
                             .gap_3()
                             .child(div().flex_1().min_w_0().child(self.field(Field::Host, cx)))
-                            .child(div().pt(px(7.)).child("Port"))
+                            .child(
+                                div()
+                                    .h(px(CONTROL_HEIGHT))
+                                    .flex()
+                                    .items_center()
+                                    .child("Port"),
+                            )
                             .child(div().w(px(86.)).child(self.field(Field::Port, cx))),
                     ))
                 };
@@ -869,6 +949,7 @@ impl ConnectionEditor {
                             "Password",
                             Input::new(&self.password)
                                 .h(px(CONTROL_HEIGHT))
+                                .bg(cx.theme().secondary)
                                 .aria_label("Password")
                                 .content_type(InputContentType::Password),
                         ))
@@ -914,34 +995,28 @@ impl ConnectionEditor {
         };
         fields.child(self.storage_location(compact, cx)).child(
             div()
-                .mt_2()
-                .p_3()
-                .rounded(px(5.))
-                .bg(cx.theme().sidebar)
-                .flex()
-                .flex_col()
-                .min_w_0()
-                .gap_1()
-                .child(
-                    Label::new(target_label)
-                        .text_size(px(12.))
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .child(target),
+                .mt(px(4.))
+                .pt(px(8.))
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .text_size(px(12.))
+                .text_color(cx.theme().muted_foreground)
+                .child(Self::row(target_label, target)),
         )
     }
 
     fn settings_group(title: &'static str, cx: &Context<Self>) -> Div {
-        div().flex().flex_col().gap_2().child(
+        div().flex().flex_col().gap(px(10.)).child(
             div()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .pb_1()
+                .flex()
+                .items_center()
+                .gap_3()
                 .child(
                     Label::new(title)
                         .id(title)
                         .font_weight(FontWeight::SEMIBOLD),
-                ),
+                )
+                .child(div().flex_1().h(px(1.)).bg(cx.theme().border)),
         )
     }
 
@@ -1066,7 +1141,7 @@ impl ConnectionEditor {
         div()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap(px(18.))
             .child(access)
             .children(transactions)
             .child(lifecycle)
@@ -1084,10 +1159,9 @@ impl ConnectionEditor {
                 "Default trusted roots"
             }))
             .child(
-                Button::new("choose-ca")
-                    .small()
-                    .h(px(CONTROL_HEIGHT))
-                    .label("Choose CA…")
+                crate::desktop::dialog::action_button("choose-ca")
+                    .label("Choose…")
+                    .accessibility_label("Choose CA")
                     .track_focus(&self.certificate_focus)
                     .disabled(self.file_picker.is_some())
                     .on_click(cx.listener(|editor, _, window, cx| {
@@ -1095,10 +1169,10 @@ impl ConnectionEditor {
                     })),
             )
             .children(self.draft.has_sample_ca().then(|| {
-                Button::new("clear-ca")
-                    .small()
+                crate::desktop::dialog::action_button("clear-ca")
                     .ghost()
-                    .label("Use default trusted roots")
+                    .label("Use default")
+                    .accessibility_label("Use default trusted roots")
                     .on_click(cx.listener(|editor, _, window, cx| {
                         let _ = editor.draft.set_sample_ca(None);
                         editor.invalidate(cx);
@@ -1110,7 +1184,7 @@ impl ConnectionEditor {
     fn transport(&self, cx: &Context<Self>) -> Div {
         let ssh = Self::settings_group("SSH tunnel", cx);
         let tls = Self::settings_group("TLS verification", cx);
-        let groups = div().flex().flex_col().gap_3();
+        let groups = div().flex().flex_col().gap(px(18.));
         if self.draft.engine.network_endpoint().is_none() {
             return groups
                 .child(ssh.child(Label::new("Unavailable for local SQLite files.")))
@@ -1163,7 +1237,7 @@ impl ConnectionEditor {
                 self.certificate_issue
                     .map(|message| Label::new(message).text_color(cx.theme().danger)),
             );
-        let fixtures = div().flex().flex_wrap().gap_1().children(
+        let fixtures = Self::segments(cx).children(
             std::iter::once(None)
                 .chain(TransportError::ALL.into_iter().map(Some))
                 .filter(|error| *error != Some(TransportError::SshHostKey) || self.draft.ssh)
@@ -1171,16 +1245,12 @@ impl ConnectionEditor {
                 .map(|(index, fixture)| {
                     let selected =
                         fixture == self.draft.transport_fixture(self.transport_fixture).err();
-                    let button = Button::new(("transport-fixture", index))
-                        .small()
-                        .h(px(CONTROL_HEIGHT))
-                        .label(fixture.map_or("Pass", TransportError::label))
-                        .toggled(selected);
-                    let button = if selected {
-                        button.primary().outline()
-                    } else {
-                        button.ghost()
-                    };
+                    let button = Self::segment(
+                        Button::new(("transport-fixture", index)),
+                        fixture.map_or("Pass", TransportError::label),
+                        selected,
+                        cx,
+                    );
                     button.on_click(cx.listener(move |editor, _, _, cx| {
                         if editor.transport_fixture != fixture {
                             editor.transport_fixture = fixture;
@@ -1189,10 +1259,9 @@ impl ConnectionEditor {
                     }))
                 }),
         );
-        groups
-            .child(ssh)
-            .child(tls)
-            .child(Self::settings_group("Demo test outcome", cx).child(fixtures))
+        groups.child(ssh).child(tls).child(
+            Self::settings_group("Demo test outcome", cx).child(div().flex().child(fixtures)),
+        )
     }
 
     fn section_content(&self, compact: bool, cx: &Context<Self>) -> Div {
@@ -1212,11 +1281,11 @@ impl ConnectionEditor {
         div()
             .w(px(ENGINE_RAIL_WIDTH))
             .flex_shrink_0()
-            .bg(theme.sidebar)
+            .bg(theme.sidebar.blend(theme.foreground.alpha(0.028)))
             .border_r_1()
             .border_color(theme.border)
-            .px_3()
-            .py_4()
+            .px(px(10.))
+            .py(px(18.))
             .flex()
             .flex_col()
             .gap_1()
@@ -1233,6 +1302,8 @@ impl ConnectionEditor {
                 let focus = &self.engine_focus[index];
                 let keyboard_focused = window.last_input_was_keyboard() && focus.is_focused(window);
                 choice_surface(selected, keyboard_focused, cx)
+                    .rounded(px(6.))
+                    .when(selected, |row| row.bg(theme.sidebar_accent))
                     .id(("connection-engine-surface", index))
                     .key_context(CHOICE_CONTEXT)
                     .on_action(cx.listener(move |editor, _: &ActivateChoice, window, cx| {
@@ -1263,7 +1334,7 @@ impl ConnectionEditor {
                             .focus_ring(false)
                             .h_full()
                             .w_full()
-                            .px_1()
+                            .px(px(8.))
                             .track_focus(focus)
                             .selected(selected)
                             .toggled(selected)
@@ -1277,7 +1348,12 @@ impl ConnectionEditor {
                                     .gap_2()
                                     .child(EngineIcon(engine))
                                     .child(
-                                        Label::new(engine.name()).text_size(px(UI_TEXT)).truncate(),
+                                        Label::new(engine.name())
+                                            .text_size(px(UI_TEXT))
+                                            .when(selected, |label| {
+                                                label.font_weight(FontWeight::SEMIBOLD)
+                                            })
+                                            .truncate(),
                                     ),
                             )
                             .on_click(cx.listener(move |editor, _, window, cx| {
@@ -1303,7 +1379,7 @@ impl ConnectionEditor {
                     .items_start()
                     .gap_3()
                     .px(FORM_INSET)
-                    .py_3()
+                    .py(px(12.))
                     .when(narrow, |row| row.flex_col().gap_1())
                     .child(
                         div()
@@ -1315,6 +1391,9 @@ impl ConnectionEditor {
                     .child(
                         div()
                             .h(px(if narrow { 20. } else { CONTROL_HEIGHT }))
+                            .px_2()
+                            .rounded(px(6.))
+                            .bg(theme.secondary)
                             .flex_shrink_0()
                             .flex()
                             .items_center()
@@ -1339,30 +1418,31 @@ impl ConnectionEditor {
                         .accessibility_label("Database engine"),
                 ))
             }))
-            .child(
+            .children((!self.draft.live).then(|| {
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap_1()
+                    .gap_x(px(4.))
                     .px(FORM_INSET)
-                    .py(px(6.))
-                    .bg(theme.tab_bar)
-                    .border_t_1()
-                    .border_color(theme.border)
                     .children(
                         Section::ALL
                             .into_iter()
                             .enumerate()
-                            .filter(|(_, section)| {
-                                !self.draft.live || *section == Section::Endpoint
-                            })
                             .map(|(index, section)| {
                                 let selected = section == self.section;
                                 let focus = &self.section_focus[index];
                                 let keyboard_focused =
                                     window.last_input_was_keyboard() && focus.is_focused(window);
                                 choice_surface(selected, keyboard_focused, cx)
+                                    .bg(theme.transparent)
+                                    .when(selected && !keyboard_focused, |tab| {
+                                        tab.rounded(px(0.))
+                                            .border_b_2()
+                                            .border_color(theme.primary)
+                                            .border_t_0()
+                                            .border_x_0()
+                                    })
                                     .id(("connection-section-surface", index))
                                     .key_context(CHOICE_CONTEXT)
                                     .on_action(cx.listener(
@@ -1371,9 +1451,21 @@ impl ConnectionEditor {
                                         },
                                     ))
                                     .child(
-                                        surface_button(Button::new(("section", index)), cx)
+                                        Button::new(("section", index))
+                                            .custom(
+                                                ButtonCustomVariant::new(cx)
+                                                    .foreground(if selected {
+                                                        theme.foreground
+                                                    } else {
+                                                        theme.muted_foreground
+                                                    })
+                                                    .hover(theme.button_hover)
+                                                    .active(theme.button_active),
+                                            )
                                             .small()
-                                            .h(px(28.))
+                                            .px(px(10.))
+                                            .text_size(px(13.))
+                                            .h(px(32.))
                                             .focus_ring(false)
                                             .track_focus(focus)
                                             .selected(selected)
@@ -1384,11 +1476,19 @@ impl ConnectionEditor {
                                             })),
                                     )
                             }),
-                    ),
-            )
+                    )
+            }))
     }
 
-    fn footer(&self, cx: &Context<Self>) -> Div {
+    fn footer(&self, width: Pixels, cx: &Context<Self>) -> Div {
+        let compact = width < px(430.);
+        let action_button = |id: &'static str| {
+            crate::desktop::dialog::action_button(id)
+                .w(px(if compact { 96. } else { 122. }))
+                .h(px(30.))
+                .rounded(px(5.))
+                .flex_shrink_0()
+        };
         let transport =
             self.section == Section::Transport && self.draft.engine.network_endpoint().is_some();
         let running = self.check_running();
@@ -1400,81 +1500,17 @@ impl ConnectionEditor {
             (false, false, true) => "Run demo transport test",
             (false, false, false) => "Check demo settings",
         };
-        let outcome = if self.folder_task.is_some() {
-            Some((Status::Loading, "Creating the workspace folder…"))
-        } else if let Some(message) = self.folder_issue {
-            Some((Status::Failed, message))
-        } else if self.issue.is_some() {
-            Some((Status::NotApplied, "Review the highlighted field."))
-        } else {
-            self.check.as_ref().map(|check| match check {
-                ConnectionCheck::Running { .. } if live => {
-                    (Status::Loading, "Testing the connection…")
-                }
-                ConnectionCheck::Running { .. } => (Status::Loading, "Running transport fixture…"),
-                ConnectionCheck::Canceled => {
-                    (Status::Canceled, "Test canceled. You can try again.")
-                }
-                ConnectionCheck::Failed(message) => (Status::Failed, *message),
-                ConnectionCheck::Passed if live && self.draft.engine == Engine::Sqlite => (
-                    Status::Complete,
-                    "SQLite file opened successfully in read-only mode.",
-                ),
-                ConnectionCheck::Passed if live => (
-                    Status::Complete,
-                    "Connection test passed. Click Connect to open the workspace.",
-                ),
-                ConnectionCheck::Passed => (Status::Complete, "Demo settings passed."),
-            })
-        };
-        let target = StatusTarget::fixture(self.draft.engine, "Connection settings");
         div()
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(px(10.))
             .px(FORM_INSET)
-            .py_2()
+            .py(px(12.))
             .border_t_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().sidebar)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .min_h(px(24.))
-                    .when_some(outcome, |row, (state, detail)| {
-                        row.child(Notice::new(state, target).detail(detail).inline(
-                            "connection-test-status",
-                            &self.status_focus,
-                            cx,
-                        ))
-                    })
-                    .when(outcome.is_none(), |row| {
-                        row.gap_2()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(Icon::new(IconName::Info).size(px(14.)).flex_shrink_0())
-                            .child(
-                                Label::new(if self.draft.live {
-                                    if self.draft.allows_live_creation() {
-                                        "Review each table or view before creating it."
-                                    } else {
-                                        match self.draft.engine {
-                                            Engine::Mongo => "Browse documents in read-only mode.",
-                                            Engine::Redis if self.draft.allows_redis_key_scan() => {
-                                                "Search for keys by prefix."
-                                            }
-                                            Engine::Redis => "Open a known key by its exact name.",
-                                            _ => "Browse data and run read-only SQL.",
-                                        }
-                                    }
-                                } else {
-                                    "Uses offline sample data."
-                                })
-                                .text_size(px(12.)),
-                            )
-                    }),
-            )
+            .child(self.report(cx))
             .child(
                 div()
                     .flex()
@@ -1483,34 +1519,35 @@ impl ConnectionEditor {
                     .items_center()
                     .gap_2()
                     .child(
-                        command(
-                            "test-connection",
-                            if running {
-                                IconName::Square
-                            } else {
-                                IconName::Check
-                            },
-                            check_label,
-                        )
-                        .outline()
-                        .track_focus(&self.check_focus)
-                        .disabled(self.folder_task.is_some() || self.file_picker.is_some())
-                        .on_click(cx.listener(|editor, _, window, cx| {
-                            editor.check_connection(window, cx);
-                        })),
+                        action_button("test-connection")
+                            .mr_auto()
+                            .label(match (compact, running) {
+                                (true, true) => "Stop",
+                                (true, false) => "Test",
+                                (false, true) => "Cancel test",
+                                (false, false) => "Test connection",
+                            })
+                            .accessibility_label(check_label)
+                            .outline()
+                            .track_focus(&self.check_focus)
+                            .disabled(self.folder_task.is_some() || self.file_picker.is_some())
+                            .on_click(cx.listener(|editor, _, window, cx| {
+                                editor.check_connection(window, cx);
+                            })),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .flex_shrink_0()
+                            .flex_wrap()
+                            .min_w_0()
+                            .max_w_full()
+                            .justify_end()
                             .ml_auto()
                             .gap_2()
                             .child(
-                                Button::new("cancel-setup")
-                                    .small()
-                                    .h(px(CONTROL_HEIGHT))
-                                    .ghost()
+                                action_button("cancel-setup")
+                                    .outline()
                                     .label("Cancel")
                                     .disabled(self.folder_task.is_some())
                                     .on_click(cx.listener(|editor, _, window, cx| {
@@ -1519,8 +1556,9 @@ impl ConnectionEditor {
                                     })),
                             )
                             .child(
-                                Button::new("open-demo")
-                                    .label(if self.draft.live {
+                                action_button("open-demo")
+                                    .label(if live { "Connect" } else { "Open demo" })
+                                    .accessibility_label(if live {
                                         "Connect"
                                     } else {
                                         "Open demo workspace"
@@ -1530,11 +1568,9 @@ impl ConnectionEditor {
                                             || self.file_picker.is_some()
                                             || running,
                                     )
-                                    .h(px(CONTROL_HEIGHT))
-                                    .px_3()
                                     .primary()
                                     .border_1()
-                                    .border_color(cx.theme().primary)
+                                    .border_color(cx.theme().button_primary_hover)
                                     .on_click(cx.listener(|editor, _, window, cx| {
                                         editor.connect(window, cx);
                                     })),
@@ -1572,6 +1608,10 @@ impl Render for ConnectionEditor {
         let show_rail = show_engine_rail(dialog_size);
         let content_width = form_width(dialog_size);
         let scroll = self.form_scroll.clone();
+        // In short windows keep the actions fixed and let the header scroll
+        // with the form so the picker and inputs stay reachable.
+        let scroll_header = scroll_header_with_form(dialog_size);
+        let header = || self.header(content_width, !show_rail, window, cx);
         div()
             .id("connection-editor")
             .track_focus(&self.dialog_focus)
@@ -1593,7 +1633,7 @@ impl Render for ConnectionEditor {
                     .min_w_0()
                     .min_h_0()
                     .flex_1()
-                    .child(self.header(content_width, !show_rail, window, cx))
+                    .children((!scroll_header).then(header))
                     .child(
                         div()
                             .on_children_prepainted(move |_, window, _| {
@@ -1604,11 +1644,15 @@ impl Render for ConnectionEditor {
                             .min_h_0()
                             .track_scroll(&self.form_scroll)
                             .overflow_y_scroll()
-                            .px(FORM_INSET)
-                            .py_4()
-                            .child(self.section_content(content_width < px(540.), cx)),
+                            .children(scroll_header.then(header))
+                            .child(
+                                div()
+                                    .px(FORM_INSET)
+                                    .py(px(16.))
+                                    .child(self.section_content(content_width < px(540.), cx)),
+                            ),
                     )
-                    .child(self.footer(cx)),
+                    .child(self.footer(content_width, cx)),
             )
     }
 }
@@ -1632,6 +1676,10 @@ fn capped_dialog_size(frame: Size<Pixels>, margin: Pixels) -> Size<Pixels> {
     )
 }
 
+fn scroll_header_with_form(dialog: Size<Pixels>) -> bool {
+    dialog.height < px(430.) || form_width(dialog) < px(454.)
+}
+
 fn show_engine_rail(dialog_size: Size<Pixels>) -> bool {
     dialog_size.width >= MIN_RAIL_WIDTH && dialog_size.height >= MIN_RAIL_HEIGHT
 }
@@ -1648,16 +1696,24 @@ fn form_width(dialog: Size<Pixels>) -> Pixels {
 #[cfg(test)]
 mod tests {
     use super::{
-        MIN_RAIL_HEIGHT, MIN_RAIL_WIDTH, capped_dialog_size, form_width, show_engine_rail,
+        MAX_DIALOG_SIZE, MIN_RAIL_HEIGHT, MIN_RAIL_WIDTH, capped_dialog_size, form_width,
+        show_engine_rail,
     };
     use gpui_kit::{px, size};
 
     #[test]
     fn folder_controls_use_the_width_left_after_the_engine_rail() {
-        assert_eq!(form_width(size(px(880.), px(504.))), px(654.));
+        assert_eq!(form_width(MAX_DIALOG_SIZE), px(670.));
         assert_eq!(form_width(size(px(680.), px(504.))), px(454.));
         assert_eq!(form_width(size(px(480.), px(504.))), px(478.));
         assert_eq!(form_width(size(px(680.), px(300.))), px(678.));
+    }
+
+    #[test]
+    fn header_scrolls_when_fixed_controls_would_crowd_out_the_form() {
+        assert!(super::scroll_header_with_form(size(px(700.), px(380.))));
+        assert!(super::scroll_header_with_form(size(px(400.), px(510.))));
+        assert!(!super::scroll_header_with_form(MAX_DIALOG_SIZE));
     }
 
     #[test]
@@ -1674,11 +1730,11 @@ mod tests {
     }
 
     #[test]
-    fn connection_dialog_keeps_its_original_size_and_shrinks_to_fit() {
+    fn connection_dialog_uses_its_compact_cap_and_shrinks_to_fit() {
         let margin = px(16.);
         assert_eq!(
             capped_dialog_size(size(px(1440.), px(900.)), margin),
-            size(px(880.), px(504.))
+            size(px(896.), px(584.))
         );
         assert_eq!(
             capped_dialog_size(size(px(600.), px(430.)), margin),

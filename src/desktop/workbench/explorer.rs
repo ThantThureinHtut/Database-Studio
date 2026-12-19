@@ -1,8 +1,12 @@
+mod breadcrumb;
 mod catalog_groups;
 mod catalog_search;
+mod details;
 mod file_actions;
 mod live;
+mod menu;
 mod selection;
+pub(super) mod table_folders;
 
 use self::catalog_groups::Category;
 use self::file_actions::FileClipboard;
@@ -11,33 +15,35 @@ use super::edit::Edit;
 use super::query_files::{QueryItemSource, QueryItems};
 use super::tables::{MAX_DEMO_TABLES, TableId};
 use super::{
-    Action, ActiveTheme, Button, ContextMenuExt, DropdownMenu, Engine, Field, IconName, PopupMenu,
-    PopupMenuItem, QueryId, Sizable, Tab, Workbench, WorkspaceProfile, query,
+    Action, ActiveTheme, Button, ContextMenuExt, Engine, Field, IconName, PopupMenu, PopupMenuItem,
+    QueryId, Sizable, Tab, Workbench, WorkspaceProfile, query,
 };
 use crate::desktop::{
     catalog,
     chrome::{
-        EngineIcon, ExplorerIcon, UI_TEXT, icon_button, menu_command, menu_icon, surface_button,
+        EngineIcon, ExplorerIcon, UI_TEXT, flat_button, icon_button, menu_command, menu_icon,
+        surface_button,
     },
     status::{Notice, State as Status, Target as StatusTarget},
     toast::{ToastMessage, ToastWindowExt},
 };
-use gpui_kit::component::{
-    FocusableExt,
-    input::{Copy, Cut, Paste, Redo, SelectAll, Undo},
-};
+use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::{path::Path, rc::Rc, time::Duration};
 
 const RETRY_FIXTURE: &str = "Explorer retry";
 const ROW_HEIGHT: Pixels = px(24.);
-const ROW_INSET: Pixels = px(7.);
+const ROW_INSET: Pixels = px(12.);
 const LEVEL_INDENT: Pixels = px(19.);
-const DISCLOSURE_SIZE: Pixels = px(18.);
-const DISCLOSURE_SLOT: Pixels = px(22.);
+const DISCLOSURE_SIZE: Pixels = px(16.);
+const DISCLOSURE_SLOT: Pixels = px(20.);
 const NODE_ICON_SLOT: Pixels = px(18.);
-const NODE_LABEL_GAP: Pixels = px(4.);
+const NODE_LABEL_GAP: Pixels = px(5.);
+use table_folders::{
+    MAX_FOLDERS, TABLES_ROOT, TableDrag, TableLocation, expand_table_folder_path, table_id,
+};
+
 const QUERY_FILES_CONTEXT: &str = "DataStudioQueryFiles";
 
 pub(super) fn query_file_icon(engine: Engine) -> ExplorerIcon {
@@ -48,28 +54,37 @@ pub(super) fn query_file_icon(engine: Engine) -> ExplorerIcon {
     }
 }
 
-struct QueryDragPreview {
+struct ExplorerDragPreview {
     name: SharedString,
     icon: ExplorerIcon,
+    cursor_offset: Point<Pixels>,
 }
 
-impl Render for QueryDragPreview {
+impl Render for ExplorerDragPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .h(ROW_HEIGHT)
-            .max_w(px(240.))
-            .rounded(px(4.))
-            .border_1()
-            .border_color(cx.theme().primary)
-            .bg(cx.theme().sidebar_accent)
-            .text_color(cx.theme().sidebar_accent_foreground)
-            .text_size(px(UI_TEXT))
-            .child(self.icon.glyph(cx.theme().mode.is_dark(), true))
-            .child(div().min_w_0().truncate().child(self.name.clone()))
+        let theme = cx.theme();
+        // GPUI anchors the overlay to where the row was grabbed. Offset the chip to
+        // the pointer so grabbing the name and grabbing the indentation look alike.
+        div().child(
+            div()
+                .relative()
+                .left(self.cursor_offset.x + px(12.))
+                .top(self.cursor_offset.y + px(12.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .h(px(20.))
+                .max_w(px(208.))
+                .rounded_full()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.sidebar)
+                .text_color(theme.sidebar_foreground)
+                .text_size(px(12.))
+                .child(self.icon.glyph(theme.mode.is_dark(), false))
+                .child(div().min_w_0().truncate().child(self.name.clone())),
+        )
     }
 }
 
@@ -94,9 +109,11 @@ actions!(
     datastudio_explorer,
     [
         RefreshExplorer,
+        OpenExplorerList,
         RenameExplorerItem,
         DeleteExplorerQueryEntry,
         OpenQueryConsole,
+        NewExplorerQueryFile,
         OpenExplorerQueryFile,
         UndoDeleteQueryFile,
         RedoDeleteQueryFile
@@ -123,11 +140,12 @@ pub(super) fn init(cx: &mut App) {
         SelectAll,
         Some(QUERY_FILES_CONTEXT),
     )]);
-    let (refresh, console, open_file, copy, cut, paste) = if cfg!(target_os = "macos") {
+    let (refresh, console, new_file, open_file, copy, cut, paste) = if cfg!(target_os = "macos") {
         (
             "cmd-r",
             "cmd-shift-l",
             "cmd-shift-j",
+            "cmd-o",
             "cmd-c",
             "cmd-x",
             "cmd-v",
@@ -137,6 +155,7 @@ pub(super) fn init(cx: &mut App) {
             "ctrl-r",
             "ctrl-shift-l",
             "ctrl-shift-j",
+            "ctrl-o",
             "ctrl-c",
             "ctrl-x",
             "ctrl-v",
@@ -145,7 +164,9 @@ pub(super) fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(refresh, RefreshExplorer, context),
         KeyBinding::new("f2", RenameExplorerItem, context),
+        KeyBinding::new("f4", OpenExplorerList, context),
         KeyBinding::new(console, OpenQueryConsole, context),
+        KeyBinding::new(new_file, NewExplorerQueryFile, context),
         KeyBinding::new(open_file, OpenExplorerQueryFile, context),
         KeyBinding::new(copy, Copy, context),
         KeyBinding::new(cut, Cut, context),
@@ -168,7 +189,8 @@ fn query_history_bindings() -> [KeyBinding; 2] {
 
 #[derive(Clone, Copy)]
 pub(super) enum CreationSource {
-    Query(super::query::QuerySource, (EntityId, u64)),
+    Assistant,
+    Query(super::query::QuerySource, (EntityId, u64), u64),
     Designer(EntityId),
 }
 
@@ -184,8 +206,8 @@ pub(super) struct ExplorerProfile {
     expanded: [bool; Folder::COUNT],
     branch: Branch,
     live: live::LiveExplorer,
+    details: details::Tree,
     focus: [FocusHandle; NodeKind::COUNT],
-    menu_focus: [FocusHandle; 4 + MAX_DEMO_TABLES],
     expanders: [FocusHandle; Folder::COUNT],
     status_detail_focus: FocusHandle,
 }
@@ -196,8 +218,8 @@ impl ExplorerProfile {
             expanded: default_expansion(),
             branch: Branch::default(),
             live: live::LiveExplorer::default(),
+            details: Default::default(),
             focus: std::array::from_fn(|_| cx.focus_handle()),
-            menu_focus: std::array::from_fn(|_| cx.focus_handle()),
             expanders: std::array::from_fn(|_| cx.focus_handle()),
             status_detail_focus: cx.focus_handle(),
         }
@@ -209,6 +231,7 @@ impl ExplorerProfile {
 
     pub(super) fn invalidate(&mut self) {
         self.branch = Branch::default();
+        self.details.clear();
         self.live.invalidate();
     }
 }
@@ -216,15 +239,17 @@ impl ExplorerProfile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Folder {
     Profile,
+    Database,
     DatabaseObjects,
     Namespace,
     ServerObjects,
     QueryFiles,
     Catalog(Category),
+    Demo(usize),
 }
 
 impl Folder {
-    const COUNT: usize = 5 + Category::COUNT;
+    const COUNT: usize = 6 + Category::COUNT + MAX_FOLDERS;
 
     const fn index(self) -> usize {
         match self {
@@ -233,7 +258,9 @@ impl Folder {
             Self::Namespace => 2,
             Self::ServerObjects => 3,
             Self::QueryFiles => 4,
-            Self::Catalog(category) => 5 + category as usize,
+            Self::Database => 5,
+            Self::Catalog(category) => 6 + category as usize,
+            Self::Demo(id) => 6 + Category::COUNT + id,
         }
     }
 }
@@ -242,7 +269,7 @@ fn default_expansion() -> [bool; Folder::COUNT] {
     let mut expanded = [false; Folder::COUNT];
     for folder in [
         Folder::Profile,
-        Folder::DatabaseObjects,
+        Folder::Database,
         Folder::Namespace,
         Folder::Catalog(Category::Data),
         Folder::QueryFiles,
@@ -282,33 +309,40 @@ pub(super) enum NodeKind {
     QueryEntry(QueryId),
     Object,
     DemoTable(TableId),
+    TableFolder(usize),
     Namespace,
     Status,
+    Database,
     DatabaseObjects,
     ServerObjects,
     QueryFiles,
     CatalogFolder(Category),
     CatalogItem(Category, usize),
     Live(usize, u64),
+    Detail(usize, usize),
 }
 
 impl NodeKind {
-    const COUNT: usize = 8 + Category::COUNT * (Category::MAX_ITEMS + 1) + MAX_DEMO_TABLES;
+    const COUNT: usize =
+        9 + Category::COUNT * (Category::MAX_ITEMS + 1) + MAX_DEMO_TABLES + MAX_FOLDERS;
 
     fn index(self) -> usize {
         match self {
             Self::Profile => 0,
             Self::Query => 1,
-            Self::QueryEntry(id) => Self::COUNT + 2 * id.0,
-            Self::Live(index, _) => Self::COUNT + 2 * index + 1,
+            Self::QueryEntry(id) => Self::COUNT + 3 * id.0,
+            Self::Live(index, _) => Self::COUNT + 3 * index + 1,
+            Self::Detail(branch, row) => Self::COUNT + 3 * (branch * 1024 + row) + 2,
             Self::Object => 2,
-            Self::DemoTable(id) => 8 + Category::COUNT * (Category::MAX_ITEMS + 1) + id.0 - 1,
+            Self::DemoTable(id) => 9 + Category::COUNT * (Category::MAX_ITEMS + 1) + id.0 - 1,
+            Self::TableFolder(id) => Self::COUNT - MAX_FOLDERS + id,
             Self::Namespace => 3,
             Self::Status => 4,
             Self::DatabaseObjects => 5,
             Self::ServerObjects => 6,
             Self::QueryFiles => 7,
-            Self::CatalogFolder(category) => 8 + category as usize * (Category::MAX_ITEMS + 1),
+            Self::Database => 8,
+            Self::CatalogFolder(category) => 9 + category as usize * (Category::MAX_ITEMS + 1),
             Self::CatalogItem(category, position) => {
                 Self::CatalogFolder(category).index() + 1 + position
             }
@@ -326,10 +360,12 @@ impl NodeKind {
     fn folder(self) -> Option<Folder> {
         match self {
             Self::Profile => Some(Folder::Profile),
+            Self::Database => Some(Folder::Database),
             Self::DatabaseObjects => Some(Folder::DatabaseObjects),
             Self::Namespace => Some(Folder::Namespace),
             Self::ServerObjects => Some(Folder::ServerObjects),
             Self::QueryFiles => Some(Folder::QueryFiles),
+            Self::TableFolder(id) => Some(Folder::Demo(id)),
             Self::CatalogFolder(category)
                 if category == Category::Data || !category.items().is_empty() =>
             {
@@ -341,57 +377,38 @@ impl NodeKind {
 
     fn rename_action(self) -> Option<Edit> {
         match self {
-            Self::Profile => Some(Edit::Database),
+            Self::Profile | Self::Database => Some(Edit::Database),
             Self::Object | Self::DemoTable(_) => Some(Edit::Table),
             Self::Query => Some(Edit::Query),
             _ => None,
         }
     }
 
-    fn menu_index(self) -> Option<usize> {
-        match self {
-            Self::Profile => Some(0),
-            Self::Query => Some(1),
-            Self::Object => Some(2),
-            Self::DemoTable(id) => Some(2 + id.0),
-            Self::QueryFiles => Some(3 + MAX_DEMO_TABLES),
-            _ => None,
-        }
+    #[cfg(test)]
+    fn depth(self, engine: Engine) -> usize {
+        self.parent(engine)
+            .map_or(0, |parent| parent.depth(engine) + 1)
     }
 
-    fn depth(self) -> usize {
-        self.parent().map_or(0, |parent| parent.depth() + 1)
-    }
-
-    fn parent(self) -> Option<Self> {
+    fn parent(self, engine: Engine) -> Option<Self> {
         match self {
-            Self::Profile | Self::Live(..) => None,
+            Self::Profile | Self::Live(..) | Self::Detail(..) => None,
             Self::Object | Self::DemoTable(_) => Some(Self::CatalogFolder(Category::Data)),
-            Self::Namespace | Self::Status => Some(Self::DatabaseObjects),
+            Self::Namespace | Self::Status if has_database_level(engine) => Some(Self::Database),
+            Self::Namespace | Self::Status | Self::Database => Some(Self::Profile),
+            Self::DatabaseObjects => Some(Self::Database),
+            Self::TableFolder(_) => Some(Self::CatalogFolder(Category::Data)),
             Self::Query | Self::QueryEntry(_) => Some(Self::QueryFiles),
             Self::CatalogFolder(category) if category.is_server() => Some(Self::ServerObjects),
             Self::CatalogFolder(category) if category.is_database() => Some(Self::DatabaseObjects),
             Self::CatalogFolder(_) => Some(Self::Namespace),
             Self::CatalogItem(category, _) => Some(Self::CatalogFolder(category)),
-            Self::DatabaseObjects | Self::ServerObjects | Self::QueryFiles => Some(Self::Profile),
+            Self::ServerObjects | Self::QueryFiles => Some(Self::Profile),
         }
     }
 
-    fn item_count(
-        self,
-        engine: Engine,
-        has_scope: bool,
-        branch: &Branch,
-        table_count: usize,
-    ) -> Option<usize> {
-        // A closed folder still reports the items it contains.
+    fn item_count(self, table_count: usize) -> Option<usize> {
         match self {
-            Self::DatabaseObjects if has_scope && branch.result != Some(LoadResult::Ready) => None,
-            Self::DatabaseObjects | Self::ServerObjects | Self::QueryFiles => Some(
-                branch_rows([true; Folder::COUNT], engine, has_scope, branch)
-                    .filter(|kind| kind.parent() == Some(self) && *kind != Self::Status)
-                    .count(),
-            ),
             Self::CatalogFolder(Category::Data) => Some(table_count),
             Self::CatalogFolder(category) => Some(category.items().len()),
             _ => None,
@@ -427,6 +444,25 @@ fn same_query_tree(left: NodeId, right: NodeId) -> bool {
     left.profile == right.profile && left.engine == right.engine
 }
 
+// Leave room for the disclosure, icon, label and count at the minimum pane width.
+fn tree_indent(depth: usize, width: Pixels) -> Pixels {
+    let budget = (width - px(139.)).max(px(0.));
+    let step = LEVEL_INDENT.min(budget / 7.);
+    (step * depth as f32).min(budget)
+}
+
+fn query_path_hint(path: &Path, library: Option<&Path>) -> Option<String> {
+    if let Some(relative) = library.and_then(|root| path.strip_prefix(root).ok()) {
+        return Some(format!("../{}", relative.to_string_lossy()));
+    }
+    // Keep an external file recognizable without showing its absolute path.
+    Some(format!("…/{}", path.file_name()?.to_string_lossy()))
+}
+
+fn has_database_level(engine: Engine) -> bool {
+    matches!(engine, Engine::SqlServer | Engine::Postgres)
+}
+
 fn branch_rows(
     expanded: [bool; Folder::COUNT],
     engine: Engine,
@@ -434,21 +470,27 @@ fn branch_rows(
     branch: &Branch,
 ) -> impl Iterator<Item = NodeKind> + use<> {
     use NodeKind::{
-        CatalogFolder, CatalogItem, DatabaseObjects, Namespace, Object, Profile, Query, QueryFiles,
-        ServerObjects, Status,
+        CatalogFolder, CatalogItem, Database, DatabaseObjects, Namespace, Object, Profile, Query,
+        QueryFiles, ServerObjects, Status,
     };
     let is_open = move |folder: Folder| expanded[folder.index()];
     let profile_open = is_open(Folder::Profile);
-    let database_open = profile_open && is_open(Folder::DatabaseObjects);
+    let database_open = profile_open && (!has_database_level(engine) || is_open(Folder::Database));
+    let database_groups = Category::database(engine);
     let database_ready = has_scope && branch.result == Some(LoadResult::Ready);
     let namespace_open = database_open && database_ready && is_open(Folder::Namespace);
     let server = Category::server(engine);
-    let has_server = profile_open && !server.is_empty();
+    let has_server = profile_open && server.iter().any(|category| !category.items().is_empty());
     let catalog_rows = move |categories: &'static [Category], visible: bool| {
         categories
             .iter()
             .copied()
-            .filter(move |_| visible)
+            .filter(move |category| {
+                visible
+                    && (!crate::desktop::demo::relational(engine)
+                        || *category == Category::Data
+                        || !category.items().is_empty())
+            })
             .flat_map(move |category| {
                 let open = is_open(Folder::Catalog(category));
                 let count = if open { category.items().len() } else { 0 };
@@ -457,18 +499,21 @@ fn branch_rows(
                     .chain((0..count).map(move |index| CatalogItem(category, index)))
             })
     };
+    let has_objects =
+        database_open && database_ready && database_groups.iter().any(|c| !c.items().is_empty());
     [
         Some(Profile),
-        profile_open.then_some(DatabaseObjects),
+        (profile_open && has_database_level(engine)).then_some(Database),
         (database_open && !database_ready).then_some(Status),
         (database_open && database_ready).then_some(Namespace),
     ]
     .into_iter()
     .flatten()
     .chain(catalog_rows(Category::namespace(engine), namespace_open))
+    .chain(has_objects.then_some(DatabaseObjects))
     .chain(catalog_rows(
-        Category::database(engine),
-        database_open && database_ready,
+        database_groups,
+        has_objects && is_open(Folder::DatabaseObjects),
     ))
     .chain(has_server.then_some(ServerObjects))
     .chain(catalog_rows(
@@ -488,6 +533,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.activate_explorer_node(index, NodeKind::DemoTable(id), window, cx);
+        self.scroll_to_explorer_selection();
     }
 
     pub(super) fn activate_profile(
@@ -501,9 +547,6 @@ impl Workbench {
                 let profile = &mut self.profiles[previous];
                 profile.query_draft_mut().cancel();
                 profile.invalidate_review(cx);
-            }
-            for profile in &mut self.profiles {
-                profile.explorer.branch.pending = None;
             }
             self.active = Some(index);
         }
@@ -658,7 +701,11 @@ impl Workbench {
             && self.explorer.selection.current().is_some_and(|node| {
                 node.profile == index
                     && match node.kind {
-                        NodeKind::Namespace | NodeKind::Object | NodeKind::DemoTable(_) => true,
+                        NodeKind::Namespace
+                        | NodeKind::DatabaseObjects
+                        | NodeKind::Object
+                        | NodeKind::DemoTable(_)
+                        | NodeKind::TableFolder(_) => true,
                         NodeKind::CatalogFolder(category) | NodeKind::CatalogItem(category, _) => {
                             !category.is_server()
                         }
@@ -666,7 +713,7 @@ impl Workbench {
                     }
             })
         {
-            self.select_explorer_node(index, NodeKind::DatabaseObjects);
+            self.select_explorer_node(index, NodeKind::Profile);
         }
     }
 
@@ -680,7 +727,7 @@ impl Workbench {
         let explorer = &mut profile.explorer;
         if profile.draft.live
             || !explorer.is_open(Folder::Profile)
-            || !explorer.is_open(Folder::DatabaseObjects)
+            || (has_database_level(profile.draft.engine) && !explorer.is_open(Folder::Database))
             || explorer.branch.pending.is_some()
             || explorer.branch.result == Some(LoadResult::Ready)
             || !profile.draft.catalog_scope.includes_default()
@@ -739,7 +786,7 @@ impl Workbench {
         if matches!(folder, Folder::Profile | Folder::QueryFiles) && expanded {
             self.refresh_query_files(node.profile, false, window, cx);
         }
-        if matches!(folder, Folder::Profile | Folder::DatabaseObjects) {
+        if matches!(folder, Folder::Profile | Folder::Database) {
             if expanded {
                 self.load_open_explorer_branch(node.profile, window, cx);
             } else {
@@ -807,17 +854,18 @@ impl Workbench {
             kind,
             NodeKind::Query | NodeKind::Object | NodeKind::DemoTable(_)
         ) {
-            let explorer = &mut self.profiles[index].explorer;
-            let mut parent = kind.parent();
-            while let Some(ancestor) = parent {
-                if let Some(folder) = ancestor.folder() {
-                    explorer.expanded[folder.index()] = true;
+            let profile = &mut self.profiles[index];
+            if let Some(id) = table_id(kind) {
+                let location = profile.table_folders[profile.draft.engine as usize].location(id);
+                expand_table_folder_path(profile, location);
+            } else {
+                for folder in [Folder::Profile, Folder::QueryFiles] {
+                    profile.explorer.expanded[folder.index()] = true;
                 }
-                parent = ancestor.parent();
             }
         }
         self.select_explorer_node(index, kind);
-        let compact = super::narrow_shell(window.viewport_size().width);
+        let compact = super::narrow_shell(self.available_width(window));
         let keep_explorer = compact && kind == NodeKind::Profile;
         let tab = match kind {
             NodeKind::Profile if self.active != Some(index) => {
@@ -836,7 +884,9 @@ impl Workbench {
                 } else {
                     TableId::DEFAULT
                 };
-                self.choose_table(index, id, cx);
+                if !self.choose_explorer_table(index, id, window, cx) {
+                    return;
+                }
                 Some(Tab::Object)
             }
             NodeKind::Query => Some(Tab::Query),
@@ -874,429 +924,6 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(super) fn open_node_menu_item(
-        index: usize,
-        kind: NodeKind,
-        view: &WeakEntity<Self>,
-    ) -> PopupMenuItem {
-        let view = view.clone();
-        let label = if kind == NodeKind::Query {
-            "Open query editor"
-        } else {
-            "Open object"
-        };
-        menu_command(
-            if kind == NodeKind::Query {
-                IconName::FileText
-            } else {
-                IconName::Table
-            },
-            label,
-        )
-        .on_click(move |_, window, cx| {
-            let _ = view.update(cx, |view, cx| {
-                view.activate_explorer_node(index, kind, window, cx)
-            });
-        })
-    }
-
-    fn explorer_menu(
-        menu: PopupMenu,
-        node: NodeId,
-        name: &str,
-        view: &WeakEntity<Self>,
-        window: &mut Window,
-        cx: &mut Context<PopupMenu>,
-    ) -> PopupMenu {
-        let Some(workbench) = view.upgrade() else {
-            return menu;
-        };
-        workbench.update(cx, |view, cx| {
-            let selection = &mut view.explorer.selection;
-            let query_root_keeps_group = node.kind == NodeKind::QueryFiles
-                && selection.current() == Some(node)
-                && selection.group().is_some();
-            if !selection.contains(node) && !query_root_keeps_group {
-                selection.select(node);
-                cx.notify();
-            }
-        });
-        let owner = workbench.read(cx);
-        let profile = &owner.profiles[node.profile];
-        let draft = profile.draft.clone();
-        let name = name.to_owned();
-        let single_target = owner.has_single_query_target(node);
-        let menu = if owner.query_paste_parent(node).is_some() {
-            let copyable = owner.query_item_source(node).is_some()
-                || (node.kind == NodeKind::QueryFiles
-                    && profile.folder.is_some()
-                    && owner
-                        .explorer
-                        .selection
-                        .group_at(node)
-                        .is_some_and(|members| !members.is_empty()));
-            let can_paste = owner.explorer_clipboard_matches(cx);
-            let mut menu = Self::query_clipboard_menu(menu, node, view, copyable, can_paste);
-            if let Some(label) = owner.query_transfer_label(node.profile, false) {
-                menu = menu.item(menu_command(IconName::Undo2, label).action(Box::new(Undo)));
-            }
-            if let Some(label) = owner.query_transfer_label(node.profile, true) {
-                menu = menu.item(menu_command(IconName::Redo2, label).action(Box::new(Redo)));
-            }
-            if cfg!(target_os = "macos") {
-                let targets = owner.explorer_trash_targets(node);
-                if !targets.is_empty() {
-                    let trash = view.clone();
-                    let label = match targets.as_slice() {
-                        [item] if item.folder => "Delete Folder…".to_owned(),
-                        [_] => "Delete Query File…".to_owned(),
-                        _ => format!("Move {} Items to Trash…", targets.len()),
-                    };
-                    menu = menu.item(menu_command(IconName::Trash, label).danger().on_click(
-                        move |_, window, cx| {
-                            let _ = trash.update(cx, |view, cx| {
-                                view.review_explorer_trash(node, window, cx)
-                            });
-                        },
-                    ));
-                }
-            }
-            menu.separator()
-        } else {
-            menu
-        };
-        if let NodeKind::QueryEntry(id) = node.kind {
-            let Some(entry) = profile.query_files.entries.get(&id) else {
-                return menu;
-            };
-            let folder = entry.folder;
-            let path = entry.path.clone();
-            let open = view.clone();
-            let menu = menu.accessibility_label(format!("{name} actions"));
-            let menu = if folder {
-                Self::query_create_items(menu, view, node.profile, Some(id)).separator()
-            } else {
-                menu.item(
-                    menu_command(IconName::FileText, "Open Query File").on_click(
-                        move |_, window, cx| {
-                            let _ = open.update(cx, |view, cx| {
-                                view.activate_explorer_node(node.profile, node.kind, window, cx)
-                            });
-                        },
-                    ),
-                )
-                .separator()
-            };
-            let rename = view.clone();
-            let reveal_path = path.clone();
-            return menu
-                .item(
-                    menu_command(
-                        IconName::Pencil,
-                        if folder {
-                            "Rename Folder…"
-                        } else {
-                            "Rename Query File…"
-                        },
-                    )
-                    .action(Box::new(RenameExplorerItem))
-                    .disabled(!single_target)
-                    .on_click(move |_, window, cx| {
-                        let _ = rename.update(cx, |view, cx| {
-                            view.rename_query_dialog(node.profile, id, window, cx)
-                        });
-                    }),
-                )
-                .when(cfg!(target_os = "macos"), |menu| {
-                    menu.item(
-                        menu_command(IconName::FolderOpen, "Show in Finder").on_click(
-                            move |_, window, cx| {
-                                query::reveal_in_finder(reveal_path.clone(), window, cx);
-                            },
-                        ),
-                    )
-                })
-                .item(
-                    menu_command(IconName::Copy, "Copy Path").on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(
-                            path.display().to_string(),
-                        ));
-                    }),
-                );
-        }
-        let menu = if node.kind == NodeKind::QueryFiles {
-            Self::query_create_items(menu, view, node.profile, None).separator()
-        } else {
-            menu
-        };
-        let reference = match node.kind {
-            NodeKind::Query => profile.query_draft().file_reference(draft.engine),
-            NodeKind::Live(..) => profile
-                .explorer
-                .live
-                .row(node.kind)
-                .map_or_else(|| name.clone(), |row| row.reference.clone()),
-            NodeKind::Object | NodeKind::DemoTable(_) if draft.engine != Engine::Redis => {
-                format!("{}.{}", profile.catalog_namespace_name(), name)
-            }
-            _ => name.clone(),
-        };
-        let index = node.profile;
-        let can_disconnect =
-            node.kind == NodeKind::Profile && draft.live && profile.explorer.live.can_disconnect();
-        let live_table_destination = owner
-            .can_create_live(index)
-            .then(|| profile.explorer.live.table_destination(node.kind))
-            .flatten()
-            .map(|namespace| namespace.map(str::to_owned));
-        let new_view = view.clone();
-        let new_draft = draft.clone();
-        let paste_view = view.clone();
-        let mut menu = menu
-            .min_w(px(216.))
-            .accessibility_label(format!("{name} actions"))
-            .submenu_with_icon(
-                Some(menu_icon(IconName::Plus)),
-                "New",
-                window,
-                cx,
-                move |menu, _, _| {
-                    let connect = new_view.clone();
-                    let menu = menu
-                        .min_w(px(210.))
-                        .item(
-                            menu_command(IconName::Terminal, "Query Console")
-                                .action(Box::new(OpenQueryConsole)),
-                        )
-                        .item(
-                            menu_command(IconName::FolderOpen, "Open Query File…")
-                                .action(Box::new(OpenExplorerQueryFile)),
-                        )
-                        .separator();
-                    let menu = menu.when_some(live_table_destination.clone(), |menu, namespace| {
-                        let view = new_view.clone();
-                        menu.item(menu_command(IconName::Table, "Create table…").on_click(
-                            move |_, window, cx| {
-                                let _ = view.update(cx, |view, cx| {
-                                    view.open_live_table_designer(
-                                        index,
-                                        namespace.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            },
-                        ))
-                    });
-                    Self::tool_menu(
-                        menu,
-                        index,
-                        &new_draft,
-                        &[Action::Namespace, Action::Create],
-                        &new_view,
-                    )
-                    .separator()
-                    .item(
-                        menu_command(IconName::Plus, "New Connection…").on_click(
-                            move |_, window, cx| {
-                                let _ = connect.update(cx, |view, cx| {
-                                    view.open_profile_editor(None, window, cx)
-                                });
-                            },
-                        ),
-                    )
-                },
-            )
-            .submenu_with_icon(
-                Some(menu_icon(IconName::Copy)),
-                "Copy/Paste",
-                window,
-                cx,
-                move |menu, _, _| {
-                    let name = name.clone();
-                    let reference = reference.clone();
-                    let paste_view = paste_view.clone();
-                    menu.min_w(px(190.))
-                        .item(menu_command(IconName::Copy, "Copy Name").on_click(
-                            move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(name.clone()))
-                            },
-                        ))
-                        .item(
-                            menu_command(IconName::Link2, "Copy Path or Reference").on_click(
-                                move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        reference.clone(),
-                                    ))
-                                },
-                            ),
-                        )
-                        .separator()
-                        .item(
-                            menu_command(IconName::ClipboardPaste, "Paste into Query").on_click(
-                                move |_, window, cx| {
-                                    let _ = paste_view.update(cx, |view, cx| {
-                                        view.paste_into_query(index, window, cx)
-                                    });
-                                },
-                            ),
-                        )
-                },
-            )
-            .item(menu_command(IconName::RotateCw, "Refresh").action(Box::new(RefreshExplorer)))
-            .separator();
-        if can_disconnect {
-            let view = view.clone();
-            menu = menu.item(menu_command(IconName::Close, "Disconnect").on_click(
-                move |_, window, cx| {
-                    let _ = view.update(cx, |view, cx| {
-                        view.disconnect_live_catalog(index, window, cx)
-                    });
-                },
-            ));
-        }
-        if let Some(edit) = node
-            .kind
-            .rename_action()
-            .filter(|edit| edit.allowed(&draft) && single_target)
-        {
-            menu = if matches!(node.kind, NodeKind::Object | NodeKind::DemoTable(_)) {
-                let workbench = view.clone();
-                menu.item(menu_command(IconName::Pencil, "Rename table…").on_click(
-                    move |_, window, cx| {
-                        let _ = workbench.update(cx, |view, cx| {
-                            let id = if let NodeKind::DemoTable(id) = node.kind {
-                                id
-                            } else {
-                                TableId::DEFAULT
-                            };
-                            view.choose_table(index, id, cx);
-                            view.open_workspace_edit(index, edit, window, cx);
-                        });
-                    },
-                ))
-            } else {
-                menu.item(
-                    Self::workspace_edit_item(index, edit, view)
-                        .action(Box::new(RenameExplorerItem)),
-                )
-            };
-        }
-        if matches!(node.kind, NodeKind::Object | NodeKind::DemoTable(_)) {
-            menu = menu.item(Self::open_node_menu_item(index, node.kind, view));
-            if !crate::desktop::demo::relational(draft.engine) {
-                menu = Self::tool_menu(menu, index, &draft, &[Action::Add, Action::AddField], view);
-            }
-        }
-        let tools = view.clone();
-        menu = menu.separator().submenu_with_icon(
-            Some(menu_icon(IconName::Wrench)),
-            "Tools",
-            window,
-            cx,
-            move |menu, _, _| {
-                Self::tool_menu(
-                    menu.min_w(px(190.)),
-                    index,
-                    &draft,
-                    &[Action::Relationships, Action::Convert, Action::Seed],
-                    &tools,
-                )
-            },
-        );
-        let settings = view.clone();
-        if node.kind == NodeKind::Profile {
-            let history = view.clone();
-            menu = menu.item(menu_command(IconName::Clock, "Query History").on_click(
-                move |_, _, cx| {
-                    let _ = history.update(cx, |view, cx| view.show_query_history(index, cx));
-                },
-            ));
-        }
-        menu = menu.item(
-            menu_command(IconName::Settings, "Connection Settings…").on_click(
-                move |_, window, cx| {
-                    let _ = settings.update(cx, |view, cx| {
-                        view.open_profile_editor(Some(index), window, cx)
-                    });
-                },
-            ),
-        );
-        if node.kind == NodeKind::Object
-            && Action::Drop.allowed_for(&workbench.read(cx).profiles[index].draft)
-        {
-            menu = Self::tool_menu(
-                menu.separator(),
-                index,
-                &workbench.read(cx).profiles[index].draft,
-                &[Action::Drop],
-                view,
-            );
-        }
-        if node.kind == NodeKind::QueryFiles
-            && node.engine.is_some_and(crate::desktop::demo::relational)
-        {
-            menu = menu.separator().item(
-                menu_command(IconName::FolderOpen, "Import SQL File…")
-                    .action(Box::new(OpenExplorerQueryFile)),
-            );
-        }
-        if !cfg!(target_os = "macos")
-            && node.kind == NodeKind::Query
-            && workbench.read(cx).profiles[index]
-                .query_draft()
-                .can_delete_query_file()
-        {
-            let delete_view = view.clone();
-            menu = menu.separator().item(
-                menu_command(IconName::Trash, "Delete Query File…")
-                    .danger()
-                    .disabled(!single_target)
-                    .on_click(move |_, window, cx| {
-                        let _ = delete_view.update(cx, |view, cx| {
-                            view.confirm_delete_query_file(index, window, cx);
-                        });
-                    }),
-            );
-        }
-        if cfg!(target_os = "macos")
-            && node.kind == NodeKind::Query
-            && let Some(path) = workbench.read(cx).profiles[index]
-                .query_draft()
-                .file_path()
-                .map(Path::to_path_buf)
-        {
-            menu = menu.item(
-                menu_command(IconName::FolderOpen, "Show in Finder").on_click(
-                    move |_, window, cx| {
-                        query::reveal_in_finder(path.clone(), window, cx);
-                    },
-                ),
-            );
-        }
-        if node.kind == NodeKind::QueryFiles && cfg!(target_os = "macos") {
-            let draft = workbench.read(cx).profiles[index].query_draft();
-            if draft.last_deleted_query().is_some()
-                && workbench.read(cx).query_transfer_label(index, false) != Some("Undo Delete")
-            {
-                menu = menu.separator().item(
-                    menu_command(IconName::Undo2, "Undo Delete")
-                        .disabled(!draft.can_undo_delete())
-                        .action(Box::new(UndoDeleteQueryFile)),
-                );
-            }
-            if draft.can_redo_delete()
-                && workbench.read(cx).query_transfer_label(index, true) != Some("Redo Delete")
-            {
-                menu = menu.separator().item(
-                    menu_command(IconName::Redo2, "Redo Delete")
-                        .action(Box::new(RedoDeleteQueryFile)),
-                );
-            }
-        }
-        menu
-    }
-
     fn refresh_explorer(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.profiles[index].draft.live {
             self.refresh_query_files(index, true, window, cx);
@@ -1307,27 +934,6 @@ impl Workbench {
         self.load_open_explorer_branch(index, window, cx);
         self.refresh_query_files(index, true, window, cx);
         self.refresh_rows(index, cx);
-    }
-
-    fn query_create_items(
-        menu: PopupMenu,
-        owner: &WeakEntity<Self>,
-        index: usize,
-        parent: Option<QueryId>,
-    ) -> PopupMenu {
-        [
-            (false, IconName::FileText, "New Query File…"),
-            (true, IconName::FolderOpen, "New Folder…"),
-        ]
-        .into_iter()
-        .fold(menu, |menu, (folder, icon, label)| {
-            let owner = owner.clone();
-            menu.item(menu_command(icon, label).on_click(move |_, window, cx| {
-                let _ = owner.update(cx, |view, cx| {
-                    view.query_name_dialog(index, parent, folder, window, cx)
-                });
-            }))
-        })
     }
 
     fn query_row_selectable(&self, node: NodeId) -> bool {
@@ -1371,27 +977,214 @@ impl Workbench {
         })
     }
 
-    pub(super) fn explorer_list(&self, cx: &Context<Self>) -> UniformList {
+    fn choose_explorer_table(
+        &mut self,
+        index: usize,
+        id: TableId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let profile = &self.profiles[index];
+        if profile.selected_table == id {
+            return true;
+        }
+        if profile
+            .object_results
+            .as_ref()
+            .is_some_and(|results| results.read(cx).unsaved_edit(cx).is_some())
+            || matches!(&profile.tool, Some(super::Tool::Review(_, review)) if review.read(cx).definition_dirty(cx))
+            || profile.detached_tabs.contains_key(&Tab::Object)
+        {
+            window.show_toast(
+                ToastMessage::info(
+                    "Finish the edit or close the detached table before switching tables.",
+                ),
+                cx,
+            );
+            return false;
+        }
+        self.choose_table(index, id, cx);
+        true
+    }
+
+    fn open_explorer_diagram(
+        &mut self,
+        mut node: NodeId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profiles.get(node.profile) else {
+            return;
+        };
+        while let NodeKind::Detail(..) = node.kind {
+            let Some(detail) = profile.explorer.details.item(node.kind) else {
+                return;
+            };
+            node.kind = detail.parent;
+        }
+        // A live tree row may belong to an attached database, even if the editor
+        // still targets the connection default. Resolve only the clicked generation.
+        if matches!(node.kind, NodeKind::Live(..)) {
+            let Some(row) = profile.explorer.live.row(node.kind) else {
+                return;
+            };
+            if let Some(database) = &row.database {
+                self.open_tool_at(
+                    node.profile,
+                    Action::Relationships,
+                    super::ToolSource::Database(database.clone()),
+                    window,
+                    cx,
+                );
+                return;
+            }
+        }
+        self.open_tool(node.profile, Action::Relationships, window, cx);
+    }
+
+    pub(super) fn explorer_toolbar(&self, cx: &Context<Self>) -> Div {
+        use crate::desktop::chrome::hover_hint;
+        use gpui_kit::component::Disableable;
+        let target = self
+            .explorer
+            .selection
+            .current()
+            .map(|node| node.profile)
+            .or(self.active)
+            .filter(|&index| index < self.profiles.len());
+        let button = |id: &'static str, icon, label: &'static str| {
+            hover_hint(
+                icon_button(id, menu_icon(icon), label).size(px(26.)),
+                label,
+                None,
+            )
+        };
+        let divider = || div().h(px(18.)).w(px(1.)).mx(px(4.)).bg(cx.theme().border);
+        div()
+            .flex()
+            .items_center()
+            .h(px(39.))
+            .flex_shrink_0()
+            .px(px(7.))
+            .overflow_hidden()
+            .child(
+                button("explorer-new", IconName::Plus, "New connection")
+                    .on_click(cx.listener(|v, _, w, cx| v.open_profile_editor(None, w, cx))),
+            )
+            .child(
+                button(
+                    "explorer-settings",
+                    IconName::Database,
+                    "Connection settings",
+                )
+                .disabled(target.is_none())
+                .on_click(cx.listener(move |v, _, w, cx| v.open_profile_editor(target, w, cx))),
+            )
+            .child(divider())
+            .child(
+                button("explorer-refresh", IconName::RefreshCw, "Refresh")
+                    .disabled(target.is_none())
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        if let Some(index) = target {
+                            v.refresh_explorer(index, w, cx);
+                        }
+                    })),
+            )
+            .child(
+                button("explorer-disconnect", IconName::Cable, "Disconnect")
+                    .disabled(!target.is_some_and(|index| {
+                        self.profiles[index].explorer.live.can_disconnect()
+                            && !self.live_creation_pending(Some(index))
+                    }))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if let Some(index) = target {
+                            view.disconnect_live_catalog(index, window, cx);
+                        }
+                    })),
+            )
+            .child(divider())
+            .child(
+                hover_hint(
+                    icon_button(
+                        "explorer-console",
+                        ExplorerIcon::Console.menu_glyph(cx.theme().mode.is_dark()),
+                        "Query console",
+                    )
+                    .size(px(26.)),
+                    "Query console",
+                    None,
+                )
+                .disabled(target.is_none())
+                .on_click(cx.listener(move |v, _, w, cx| {
+                    if let Some(index) = target {
+                        v.activate_explorer_node(index, NodeKind::Query, w, cx);
+                    }
+                })),
+            )
+            .child(
+                button("explorer-diagram", IconName::Table2, "Relationships")
+                    .disabled(!target.is_some_and(|i| {
+                        Action::Relationships.allowed_for(&self.profiles[i].draft)
+                    }))
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        if let Some(index) = target {
+                            let selected = v
+                                .explorer
+                                .selection
+                                .current()
+                                .filter(|n| n.profile == index)
+                                .unwrap_or_else(|| {
+                                    NodeId::new(
+                                        index,
+                                        NodeKind::Profile,
+                                        v.profiles[index].draft.engine,
+                                    )
+                                });
+                            v.open_explorer_diagram(selected, w, cx);
+                        }
+                    })),
+            )
+            .child(divider())
+            .child(
+                button("explorer-visible", IconName::ScanEye, "Visible databases")
+                    .disabled(!target.is_some_and(|i| {
+                        self.profiles[i].can_read_live()
+                            && crate::desktop::live_catalog::location::network_sql(
+                                self.profiles[i].draft.engine,
+                            )
+                    }))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if let Some(index) = target {
+                            view.choose_visible(index, None, window, cx);
+                        }
+                    })),
+            )
+    }
+
+    pub(super) fn explorer_list(&self, width: Pixels, cx: &Context<Self>) -> impl IntoElement {
         let rows = self.explorer_nodes();
         let group: Rc<[QueryItemSource]> = if self.explorer.selection.group().is_some() {
             self.selected_query_sources(&rows).into()
         } else {
             Rc::from([])
         };
-        uniform_list(
-            "explorer-nodes",
-            rows.len(),
-            cx.processor(move |view, range: std::ops::Range<usize>, window, cx| {
-                rows[range]
-                    .iter()
-                    .map(|&node| view.explorer_row(node, &group, window, cx))
-                    .collect()
-            }),
+        menu::ExplorerList(
+            uniform_list(
+                "explorer-nodes",
+                rows.len(),
+                cx.processor(move |view, range: std::ops::Range<usize>, window, cx| {
+                    rows[range]
+                        .iter()
+                        .map(|&node| view.explorer_row(node, width, &group, window, cx))
+                        .collect()
+                }),
+            )
+            .track_scroll(&self.explorer.scroll)
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .into_any_element(),
         )
-        .track_scroll(&self.explorer.scroll)
-        .flex_1()
-        .min_h_0()
-        .w_full()
     }
 
     fn explorer_nodes(&self) -> Vec<NodeId> {
@@ -1415,17 +1208,35 @@ impl Workbench {
                 visible
                     .into_iter()
                     .filter(move |kind| {
-                        *kind != NodeKind::Query
-                            || (profile.query_draft().query_listed() && !nested_console)
+                        self.sidebar_view.permits(*kind)
+                            && (*kind != NodeKind::Query
+                                || (profile.query_draft().query_listed() && !nested_console))
                     })
                     .flat_map(move |kind| {
-                        let count = if kind == NodeKind::Object {
-                            profile.tables[profile.draft.engine as usize].len()
+                        let engine = profile.draft.engine;
+                        let layout = &profile.table_folders[engine as usize];
+                        let count = profile.tables[engine as usize].len();
+                        let show_tables = kind == NodeKind::CatalogFolder(Category::Data)
+                            && state.is_open(Folder::Catalog(Category::Data));
+                        let folders = if show_tables {
+                            layout.visible_nodes(
+                                Some(TABLES_ROOT),
+                                |id| state.is_open(Folder::Demo(id)),
+                                count,
+                            )
                         } else {
-                            0
+                            Vec::new()
                         };
-                        std::iter::once(kind)
-                            .chain((1..=count).map(|n| NodeKind::DemoTable(TableId(n))))
+                        (kind != NodeKind::Object)
+                            .then_some(kind)
+                            .into_iter()
+                            .chain(folders)
+                            .chain(
+                                show_tables
+                                    .then(|| layout.tables_at(None, count))
+                                    .into_iter()
+                                    .flatten(),
+                            )
                             .chain(
                                 (kind == NodeKind::QueryFiles && state.is_open(Folder::QueryFiles))
                                     .then(|| {
@@ -1457,6 +1268,7 @@ impl Workbench {
                                     .flatten(),
                             )
                     })
+                    .flat_map(move |kind| std::iter::once(kind).chain(state.details.visible(kind)))
                     .map(move |kind| NodeId::new(index, kind, profile.draft.engine))
             })
             .collect()
@@ -1517,8 +1329,10 @@ impl Workbench {
                 entry.focus.focus(window, cx);
             }
         } else if let Some(row) = profile.explorer.live.row(target.kind) {
-            row.focus.focus(window, cx);
-        } else if !matches!(target.kind, NodeKind::Live(..)) {
+            row.focus(cx).focus(window, cx);
+        } else if let Some(item) = profile.explorer.details.item(target.kind) {
+            item.focus.focus(window, cx);
+        } else if !matches!(target.kind, NodeKind::Live(..) | NodeKind::Detail(..)) {
             profile.explorer.focus[target.kind.index()].focus(window, cx);
         }
         cx.notify();
@@ -1543,6 +1357,12 @@ impl Workbench {
             && entry.expanded != (key == "right")
         {
             self.set_query_folder_expanded(node, id, key == "right", cx);
+            return;
+        }
+        if matches!(key, "left" | "right")
+            && self.profiles[node.profile].detail_expansion(node.kind) == Some(key == "left")
+        {
+            self.toggle_details(node, window, cx);
             return;
         }
         if matches!(node.kind, NodeKind::Live(..))
@@ -1592,6 +1412,12 @@ impl Workbench {
     }
 
     fn explorer_parent(&self, node: NodeId) -> Option<NodeKind> {
+        if node.kind == NodeKind::Status && self.profiles[node.profile].draft.live {
+            return Some(NodeKind::Profile);
+        }
+        if let Some(item) = self.profiles[node.profile].explorer.details.item(node.kind) {
+            return Some(item.parent);
+        }
         if let NodeKind::QueryEntry(id) = node.kind {
             self.profiles[node.profile]
                 .query_files
@@ -1601,16 +1427,31 @@ impl Workbench {
                 .map_or(Some(NodeKind::QueryFiles), |parent| {
                     Some(NodeKind::QueryEntry(parent))
                 })
+        } else if let NodeKind::TableFolder(id) = node.kind {
+            let profile = &self.profiles[node.profile];
+            Some(
+                profile.table_folders[profile.draft.engine as usize]
+                    .parent(id)
+                    .unwrap_or(TABLES_ROOT)
+                    .node(),
+            )
+        } else if let Some(id) = table_id(node.kind) {
+            let profile = &self.profiles[node.profile];
+            profile.table_folders[profile.draft.engine as usize]
+                .location(id)
+                .map(TableLocation::node)
+                .or_else(|| node.kind.parent(self.profiles[node.profile].draft.engine))
         } else if let Some(row) = self.profiles[node.profile].explorer.live.row(node.kind) {
             Some(row.parent)
         } else {
-            node.kind.parent()
+            node.kind.parent(self.profiles[node.profile].draft.engine)
         }
     }
 
     fn explorer_row(
         &self,
         node: NodeId,
+        width: Pixels,
         group: &Rc<[QueryItemSource]>,
         window: &Window,
         cx: &Context<Self>,
@@ -1618,6 +1459,10 @@ impl Workbench {
         let profile = &self.profiles[node.profile];
         let explorer = &profile.explorer;
         let live = explorer.live.row(node.kind);
+        let detail = explorer.details.item(node.kind);
+        if matches!(node.kind, NodeKind::Detail(..)) && detail.is_none() {
+            return div().into_any_element();
+        }
         if matches!(node.kind, NodeKind::Live(..)) && live.is_none() {
             return div().into_any_element();
         }
@@ -1633,7 +1478,13 @@ impl Workbench {
         } else if entry.is_some() {
             2
         } else {
-            node.kind.depth()
+            let mut depth = 0;
+            let mut ancestor = self.explorer_parent(node);
+            while let Some(kind) = ancestor {
+                depth += 1;
+                ancestor = self.explorer_parent(NodeId::new(node.profile, kind, engine));
+            }
+            depth
         };
         let mut parent = entry.and_then(|entry| entry.parent);
         while let Some(id) = parent {
@@ -1644,8 +1495,10 @@ impl Workbench {
                 .get(&id)
                 .and_then(|entry| entry.parent);
         }
-        let focus = if let Some(row) = live {
-            &row.focus
+        let focus = if let Some(d) = detail {
+            &d.focus
+        } else if let Some(row) = live {
+            row.focus(cx)
         } else {
             entry.map_or_else(|| &explorer.focus[node.kind.index()], |entry| &entry.focus)
         };
@@ -1658,18 +1511,16 @@ impl Workbench {
                 .map(|entry| entry.expanded)
         });
         let expanded = expanded.or_else(|| live.filter(|row| row.group()).map(|row| row.open));
-        let folder_icon = if expanded == Some(true) {
-            ExplorerIcon::FolderOpen
-        } else {
-            ExplorerIcon::FolderClosed
-        };
+        let detail_expansion = profile.detail_expansion(node.kind);
+        let expanded = expanded.or(detail_expansion);
+        let folder_icon = ExplorerIcon::FolderClosed;
         let query_row = self.query_row_selectable(node);
         let row = div()
             .id(("explorer-node", key))
             .flex()
             .items_center()
             .w_full()
-            .pl(ROW_INSET + LEVEL_INDENT * depth as f32)
+            .pl(ROW_INSET + tree_indent(depth, width))
             .pr(ROW_INSET)
             .h(ROW_HEIGHT)
             .text_size(px(UI_TEXT))
@@ -1734,6 +1585,11 @@ impl Workbench {
                     },
                 ))
             })
+            .when(expanded.is_some(), |row| {
+                row.on_action(cx.listener(move |view, _: &OpenExplorerList, window, cx| {
+                    view.navigate_explorer(node, "right", false, window, cx);
+                }))
+            })
             .on_action(cx.listener(move |view, _: &RefreshExplorer, window, cx| {
                 view.refresh_explorer(node.profile, window, cx);
             }))
@@ -1749,12 +1605,10 @@ impl Workbench {
                     if let NodeKind::QueryEntry(id) = node.kind {
                         view.rename_query_dialog(node.profile, id, window, cx);
                     } else if let Some(edit) = node.kind.rename_action() {
-                        match node.kind {
-                            NodeKind::DemoTable(id) => view.choose_table(node.profile, id, cx),
-                            NodeKind::Object => {
-                                view.choose_table(node.profile, TableId::DEFAULT, cx)
-                            }
-                            _ => {}
+                        if let Some(id) = table_id(node.kind)
+                            && !view.choose_explorer_table(node.profile, id, window, cx)
+                        {
+                            return;
                         }
                         view.open_workspace_edit(node.profile, edit, window, cx);
                     }
@@ -1768,6 +1622,12 @@ impl Workbench {
             .on_action(cx.listener(move |view, _: &OpenQueryConsole, window, cx| {
                 view.activate_explorer_node(node.profile, NodeKind::Query, window, cx);
             }))
+            .on_action(
+                cx.listener(move |view, _: &NewExplorerQueryFile, window, cx| {
+                    let parent = view.query_paste_parent(node).flatten();
+                    view.query_name_dialog(node.profile, parent, false, window, cx);
+                }),
+            )
             .on_action(
                 cx.listener(move |view, _: &OpenExplorerQueryFile, window, cx| {
                     view.activate_profile(node.profile, window, cx);
@@ -1805,6 +1665,12 @@ impl Workbench {
         let entry_name = entry.map(|entry| entry.name());
         let (name, icon) = match node.kind {
             NodeKind::QueryFiles => ("Query Files", Some(ExplorerIcon::QueryFiles)),
+            NodeKind::TableFolder(id) => (
+                profile.table_folders[engine as usize]
+                    .name(id)
+                    .unwrap_or("Table Folder"),
+                Some(folder_icon),
+            ),
             NodeKind::Query => (
                 profile.query_draft().file_label(engine),
                 Some(query_file_icon(engine)),
@@ -1818,6 +1684,10 @@ impl Workbench {
                 }),
             ),
             NodeKind::Status => unreachable!(),
+            NodeKind::Detail(..) => {
+                let item = detail.unwrap();
+                (item.label.as_str(), Some(item.icon.unwrap_or(folder_icon)))
+            }
             NodeKind::Live(..) => {
                 let row = live.expect("Validated live catalog node");
                 (row.label.as_str(), Some(row.icon(folder_icon)))
@@ -1826,7 +1696,34 @@ impl Workbench {
                 .catalog_node_display(kind, folder_icon)
                 .expect("Catalog row"),
         };
-        let count = if node.kind == NodeKind::QueryFiles {
+        let badge = if profile.draft.live {
+            explorer.live.badge(node.kind)
+        } else if node.kind == NodeKind::Profile {
+            Some(usize::from(profile.draft.catalog_scope.includes_default()).to_string())
+        } else if node.kind == NodeKind::Database {
+            let fixture = catalog::fixture(engine);
+            let total = fixture.branches[0].total();
+            let visible = usize::from(profile.draft.catalog_scope.includes_default());
+            Some(format!("{visible} of {total}"))
+        } else {
+            None
+        };
+        let count = if badge.is_some() {
+            None
+        } else if let Some(item) = detail {
+            item.count
+        } else if let NodeKind::TableFolder(id) = node.kind {
+            let layout = &profile.table_folders[engine as usize];
+            Some(
+                layout.children(Some(TableLocation::Folder(id))).count()
+                    + layout
+                        .tables_at(
+                            Some(TableLocation::Folder(id)),
+                            profile.tables[engine as usize].len(),
+                        )
+                        .count(),
+            )
+        } else if node.kind == NodeKind::QueryFiles {
             Some(
                 usize::from(profile.query_draft().query_listed() && !profile.nested_console())
                     + profile
@@ -1842,25 +1739,10 @@ impl Workbench {
                         .count(),
             )
         } else if let Some(row) = live {
-            row.count
-        } else if profile.draft.live
-            && matches!(
-                node.kind,
-                NodeKind::DatabaseObjects | NodeKind::ServerObjects
-            )
-        {
-            if engine == Engine::Redis {
-                None
-            } else {
-                explorer.live.count(node.kind)
-            }
+            row.count.filter(|_| row.category())
         } else {
-            node.kind.item_count(
-                engine,
-                profile.draft.catalog_scope.includes_default(),
-                &explorer.branch,
-                1 + profile.tables[engine as usize].len(),
-            )
+            node.kind
+                .item_count(1 + profile.tables[engine as usize].len())
         };
         let file_status = if let Some(draft) = entry.and_then(|entry| entry.draft.as_ref()) {
             draft.file_status(engine, cx)
@@ -1881,17 +1763,33 @@ impl Workbench {
             });
         let file_status =
             file_status.with_missing(path.is_some_and(|path| profile.query_files.is_missing(path)));
+        let lowercase_category = matches!(node.kind, NodeKind::CatalogFolder(_))
+            || live.is_some_and(|row| row.category());
+        let category_name = lowercase_category.then(|| name.to_lowercase());
+        let name = category_name.as_deref().unwrap_or(name);
+        let file_hint = path
+            .filter(|_| !entry.is_some_and(|e| e.folder))
+            .and_then(|path| {
+                let root = profile
+                    .folder
+                    .as_ref()
+                    .map(|folder| folder.path().join("queries"));
+                query_path_hint(path, root.as_deref())
+            });
+        let hint = detail
+            .map(|d| d.hint.as_str())
+            .filter(|s| !s.is_empty())
+            .or(file_hint.as_deref());
         let selected = self.explorer.selection.contains(node);
-        let active_profile = node.kind == NodeKind::Profile && self.active == Some(node.profile);
-        let identifier = live.is_some_and(|row| !row.group())
-            || (node.kind == NodeKind::Object && engine != Engine::Redis)
-            || (node.kind == NodeKind::Namespace
-                && !matches!(engine, Engine::Mongo | Engine::Redis))
-            || matches!(
-                node.kind,
-                NodeKind::CatalogItem(..) | NodeKind::DemoTable(_)
-            );
         let glyph = match icon {
+            Some(ExplorerIcon::Database)
+                if let Some(color) = explorer.live.database_color(node.kind) =>
+            {
+                ExplorerIcon::Database
+                    .menu_glyph(theme.mode.is_dark())
+                    .text_color(color.ink(theme.mode.is_dark()))
+                    .into_any_element()
+            }
             Some(icon) => icon.glyph(theme.mode.is_dark(), selected),
             None => EngineIcon(engine).into_any_element(),
         };
@@ -1901,21 +1799,40 @@ impl Workbench {
         } else {
             theme.sidebar_foreground
         };
-        let main = surface_button(Button::new(("explorer-open", key)), cx)
-            .compact()
-            .focus_ring(false)
+        let metadata_color = if selected {
+            theme.muted_foreground
+        } else {
+            crate::desktop::theme::explorer_metadata(theme.mode)
+        };
+        let label = file_status.label(if let Some(text) = &badge {
+            format!(
+                "{name}, {text} {}",
+                match (node.kind == NodeKind::Profile, text.as_str()) {
+                    (true, "1") => "database",
+                    (false, "1") => "schema",
+                    (true, _) => "databases",
+                    (false, _) => "schemas",
+                }
+            )
+        } else {
+            match count {
+                Some(1) => format!("{name}, 1 item"),
+                Some(count) => format!("{name}, {count} items"),
+                None => hint.map_or_else(|| name.to_owned(), |h| format!("{name} {h}")),
+            }
+        });
+        let main = flat_button(("explorer-open", key), label, false, theme)
             .w_full()
             .min_w_0()
             .h(ROW_HEIGHT)
-            .px_0()
-            .track_focus(focus)
-            .toggled(selected)
+            .overflow_hidden()
+            .track_focus(&focus.clone().tab_index(0).tab_stop(true))
+            .aria_toggled(if selected {
+                accesskit::Toggled::True
+            } else {
+                accesskit::Toggled::False
+            })
             .when_some(expanded, |button, open| button.aria_expanded(open))
-            .accessibility_label(file_status.label(match count {
-                Some(1) => format!("{name}, 1 item"),
-                Some(count) => format!("{name}, {count} items"),
-                None => name.to_owned(),
-            }))
             .child(
                 div()
                     .flex()
@@ -1923,6 +1840,7 @@ impl Workbench {
                     .min_w_0()
                     .items_center()
                     .gap(NODE_LABEL_GAP)
+                    .font_weight(FontWeight::NORMAL)
                     .child(
                         div()
                             .w(NODE_ICON_SLOT)
@@ -1938,38 +1856,58 @@ impl Workbench {
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(UI_TEXT))
+                                .text_size(px(13.25))
                                 .text_color(label_color)
-                                .when(node.kind == NodeKind::Profile, |label| {
-                                    label.font_weight(FontWeight::MEDIUM)
-                                })
-                                .when(identifier, |label| {
-                                    label.font_family(theme.mono_font_family.clone())
-                                })
                                 .child(name.to_owned()),
                             cx,
                         ),
                     )
-                    .children(file_status.dots(cx))
+                    .children(hint.filter(|_| width >= px(250.)).map(|text| {
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(11.25))
+                            .text_color(metadata_color)
+                            .child(text.to_owned())
+                    }))
+                    .children(badge.map(|text| {
+                        let db = live.and_then(|r| r.database.clone());
+                        div()
+                            .id(("catalog-visibility", key))
+                            .flex_shrink_0()
+                            .px(px(2.))
+                            .h(px(21.))
+                            .flex()
+                            .items_center()
+                            .border_1()
+                            .rounded(px(3.))
+                            .border_color(theme.muted_foreground.opacity(0.18))
+                            .text_size(px(11.25))
+                            .text_color(metadata_color)
+                            .child(text)
+                            .when(
+                                profile.draft.live
+                                    && crate::desktop::live_catalog::location::network_sql(engine)
+                                    && profile.can_read_live()
+                                    && (db.is_none() || engine != Engine::Mysql),
+                                |b| {
+                                    b.cursor_pointer()
+                                        .hover(|s| s.bg(theme.secondary))
+                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                            cx.stop_propagation();
+                                            v.choose_visible(node.profile, db.clone(), w, cx);
+                                        }))
+                                },
+                            )
+                    }))
                     .children(count.map(|count| {
                         div()
                             .flex_shrink_0()
-                            .text_size(px(12.))
-                            .text_color(theme.muted_foreground)
+                            .text_size(px(11.25))
+                            .text_color(metadata_color)
                             .child(count.to_string())
-                    }))
-                    .children(
-                        (node.kind == NodeKind::Profile
-                            && !profile.draft.value(Field::Database).is_empty())
-                        .then(|| {
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(12.))
-                                .text_color(theme.muted_foreground)
-                                .child(profile.draft.value(Field::Database).to_owned())
-                        }),
-                    ),
+                    })),
             )
             .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
                 let profile = &view.profiles[node.profile];
@@ -1978,8 +1916,10 @@ impl Workbench {
                         entry.focus.focus(window, cx);
                     }
                 } else if let Some(row) = profile.explorer.live.row(node.kind) {
-                    row.focus.focus(window, cx);
-                } else if matches!(node.kind, NodeKind::Live(..)) {
+                    row.focus(cx).focus(window, cx);
+                } else if let Some(item) = profile.explorer.details.item(node.kind) {
+                    item.focus.focus(window, cx);
+                } else if matches!(node.kind, NodeKind::Live(..) | NodeKind::Detail(..)) {
                     return;
                 } else {
                     profile.explorer.focus[node.kind.index()].focus(window, cx);
@@ -1989,7 +1929,16 @@ impl Workbench {
                 }
                 let activate = event.is_keyboard() || event.click_count() == 2;
                 view.select_explorer_node(node.profile, node.kind);
-                if let Some(folder) = folder.filter(|_| activate) {
+                if matches!(node.kind, NodeKind::Detail(..)) && activate {
+                    if detail_expansion.is_some() {
+                        view.toggle_details(node, window, cx);
+                    } else if let Some(d) =
+                        view.profiles[node.profile].explorer.details.item(node.kind)
+                    {
+                        let body = format!("{}  {}", d.label, d.hint);
+                        window.show_toast(ToastMessage::info(body), cx);
+                    }
+                } else if let Some(folder) = folder.filter(|_| activate) {
                     view.toggle_explorer_branch(node, folder, window, cx);
                 } else if activate || node.kind == NodeKind::Profile {
                     view.activate_explorer_node(node.profile, node.kind, window, cx);
@@ -2028,71 +1977,103 @@ impl Workbench {
                         engine,
                         sources,
                     },
-                    move |_, _, _, cx| {
-                        cx.new(|_| QueryDragPreview {
+                    move |_, cursor_offset, _, cx| {
+                        cx.new(|_| ExplorerDragPreview {
                             name: name.clone(),
                             icon,
+                            cursor_offset,
                         })
                     },
                 )
             })
             .when_some(
+                icon.filter(|_| {
+                    !profile.draft.live
+                        && crate::desktop::demo::relational(engine)
+                        && (table_id(node.kind).is_some()
+                            || matches!(node.kind, NodeKind::TableFolder(_)))
+                }),
+                |row, icon| {
+                    let name: SharedString = name.to_owned().into();
+                    row.on_drag(
+                        TableDrag {
+                            source: node,
+                            name: name.clone(),
+                        },
+                        move |_, cursor_offset, _, cx| {
+                            cx.new(|_| ExplorerDragPreview {
+                                name: name.clone(),
+                                icon,
+                                cursor_offset,
+                            })
+                        },
+                    )
+                },
+            )
+            .when(
+                !profile.draft.live && node.kind.table_destination(engine).is_some(),
+                |row| {
+                    let view = cx.weak_entity();
+                    row.can_drop(move |drag, _, cx| {
+                        drag.downcast_ref::<TableDrag>().is_some_and(|drag| {
+                            view.upgrade()
+                                .is_some_and(|view| view.read(cx).can_drop_table(drag, node))
+                        })
+                    })
+                    .drag_over::<TableDrag>(|style, _, _, cx| {
+                        style
+                            .border_1()
+                            .bg(cx.theme().ring.opacity(0.16))
+                            .border_color(cx.theme().ring)
+                    })
+                    .on_drop(cx.listener(
+                        move |view, drag: &TableDrag, window, cx| {
+                            view.drop_table(drag, node, window, cx)
+                        },
+                    ))
+                },
+            )
+            .when_some(
                 target.filter(|_| profile.folder.is_some()),
                 |row, parent| {
                     let view = cx.weak_entity();
-                    row.border_1()
-                        .border_color(theme.transparent)
-                        .can_drop(move |drag, _, cx| {
-                            drag.downcast_ref::<QueryItems>().is_some_and(|drag| {
-                                view.upgrade().is_some_and(|view| {
-                                    view.read(cx).can_drop_query(drag, node.profile, parent)
-                                })
+                    row.can_drop(move |drag, _, cx| {
+                        drag.downcast_ref::<QueryItems>().is_some_and(|drag| {
+                            view.upgrade().is_some_and(|view| {
+                                view.read(cx).can_drop_query(drag, node.profile, parent)
                             })
                         })
-                        .drag_over::<QueryItems>(|style, _, _, cx| {
-                            style
-                                .bg(cx.theme().sidebar_accent)
-                                .border_color(cx.theme().primary)
-                        })
-                        .on_drop(cx.listener(move |view, drag: &QueryItems, window, cx| {
+                    })
+                    .drag_over::<QueryItems>(|style, _, _, cx| {
+                        style
+                            .border_1()
+                            .bg(cx.theme().ring.opacity(0.16))
+                            .border_color(cx.theme().ring)
+                    })
+                    .on_drop(cx.listener(
+                        move |view, drag: &QueryItems, window, cx| {
                             view.drop_query(drag, node.profile, parent, window, cx);
-                        }))
+                        },
+                    ))
                 },
             )
-            .children(selected.then(|| {
+            .children((selected || keyboard_focus).then(|| {
                 div()
                     .absolute()
-                    .left(px(3.))
-                    .right(px(3.))
-                    .top(px(1.))
-                    .bottom(px(1.))
+                    .left(ROW_INSET)
+                    .right(ROW_INSET)
+                    .top_0()
+                    .bottom_0()
                     .rounded(px(4.))
-                    .bg(theme.sidebar_accent)
-            }))
-            .children((selected || active_profile).then(|| {
-                div()
-                    .absolute()
-                    .left(px(5.))
-                    .top(px(5.))
-                    .bottom(px(5.))
-                    .w(px(2.))
-                    .rounded(px(1.))
-                    .bg(if selected {
-                        theme.sidebar_accent_foreground
-                    } else {
-                        theme.primary
+                    .when(selected, |band| {
+                        band.bg(crate::desktop::theme::explorer_selection(
+                            theme,
+                            focus.is_focused(window),
+                        ))
                     })
-            }))
-            .children(keyboard_focus.then(|| {
-                div()
-                    .absolute()
-                    .left(px(3.))
-                    .right(px(3.))
-                    .top(px(1.))
-                    .bottom(px(1.))
-                    .border_1()
-                    .rounded(px(4.))
-                    .border_color(theme.ring)
+                    .when(keyboard_focus, |band| {
+                        band.border_1().border_color(theme.ring)
+                    })
             }))
             .child(
                 div()
@@ -2104,31 +2085,29 @@ impl Workbench {
                         let expander_focus = folder
                             .map(|folder| &explorer.expanders[folder.index()])
                             .or_else(|| entry.map(|entry| &entry.expander_focus))
-                            .or_else(|| live.map(|row| &row.expander_focus))
+                            .or_else(|| detail.map(|row| &row.expander))
+                            .or_else(|| live.map(|row| row.expander_focus(cx)))
                             .unwrap_or(focus);
                         let pointer_focus = expander_focus.clone();
-                        surface_button(
-                            icon_button(
-                                ("explorer-expander", key),
-                                if expanded {
-                                    IconName::ChevronDown
-                                } else {
-                                    IconName::ChevronRight
-                                },
-                                format!("{} {name}", if expanded { "Collapse" } else { "Expand" }),
-                            ),
-                            cx,
+                        flat_button(
+                            ("explorer-expander", key),
+                            format!("{} {name}", if expanded { "Collapse" } else { "Expand" }),
+                            keyboard_input,
+                            theme,
                         )
                         .size(DISCLOSURE_SIZE)
-                        .focus_ring(keyboard_input)
+                        .opacity(0.84)
                         .aria_expanded(expanded)
-                        .track_focus(expander_focus)
+                        .track_focus(&expander_focus.clone().tab_index(0).tab_stop(true))
+                        .child(ExplorerIcon::disclosure(expanded, theme.mode.is_dark()))
                         .on_click(cx.listener(
                             move |view, event: &ClickEvent, window, cx| {
                                 cx.stop_propagation();
                                 if event.is_keyboard() || event.click_count() <= 1 {
                                     pointer_focus.focus(window, cx);
-                                    if let Some(folder) = folder {
+                                    if detail_expansion.is_some() {
+                                        view.toggle_details(node, window, cx);
+                                    } else if let Some(folder) = folder {
                                         view.toggle_explorer_branch(node, folder, window, cx);
                                     } else if let NodeKind::QueryEntry(id) = node.kind {
                                         view.set_query_folder_expanded(node, id, !expanded, cx);
@@ -2141,55 +2120,11 @@ impl Workbench {
                     })),
             )
             .child(div().flex_1().min_w_0().child(main));
-        let context_view = cx.entity().downgrade();
-        let dropdown_view = context_view.clone();
-        let focus = focus.clone();
-        let menu_focus = entry.map(|entry| &entry.menu_focus).or_else(|| {
-            node.kind
-                .menu_index()
-                .map(|index| &explorer.menu_focus[index])
+        let row = row.when_some(detail, |row, d| {
+            crate::desktop::chrome::hover_hint(row, format!("{}  {}", d.label, d.hint), None)
         });
-        let row = if let Some(menu_focus) = menu_focus {
-            let menu_focus = menu_focus.clone();
-            let menu_name = name.to_owned();
-            let pointer_focus = menu_focus.clone();
-            row.child(
-                div()
-                    .id(("explorer-more-trigger", key))
-                    .flex_shrink_0()
-                    .capture_any_mouse_down(move |event, window, cx| {
-                        if event.button == MouseButton::Left {
-                            pointer_focus.focus(window, cx);
-                        }
-                    })
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        surface_button(
-                            icon_button(
-                                ("explorer-more", key),
-                                IconName::Ellipsis,
-                                format!("Actions for {name}"),
-                            ),
-                            cx,
-                        )
-                        .size(px(22.))
-                        .focus_ring(keyboard_input)
-                        .track_focus(&menu_focus)
-                        .dropdown_menu(move |menu, window, cx| {
-                            Self::explorer_menu(
-                                menu.action_context(menu_focus.clone()),
-                                node,
-                                &menu_name,
-                                &dropdown_view,
-                                window,
-                                cx,
-                            )
-                        }),
-                    ),
-            )
-        } else {
-            row
-        };
+        let context_view = cx.entity().downgrade();
+        let focus = focus.clone();
         let name = name.to_owned();
         let menu_target = focus.clone();
         row.on_mouse_down(MouseButton::Right, move |_, window, cx| {
@@ -2264,6 +2199,14 @@ mod tests {
     };
     use crate::desktop::profile::Engine;
     use gpui_kit::{KeyContext, Keystroke, Task};
+
+    #[test]
+    fn narrow_panes_keep_deep_labels_visible() {
+        use super::{px, tree_indent};
+        assert_eq!(tree_indent(5, px(356.)), px(95.));
+        assert!(tree_indent(6, px(184.)) > tree_indent(5, px(184.)));
+        assert!(tree_indent(16, px(184.)) <= px(45.));
+    }
 
     #[test]
     fn database_and_server_tree_nodes_cannot_accept_query_file_drops() {
@@ -2347,7 +2290,10 @@ mod tests {
                     .chain([Status])
                 {
                     assert!(kind.index() < NodeKind::COUNT);
-                    assert_eq!(kind.depth(), kind.parent().unwrap().depth() + 1);
+                    assert_eq!(
+                        kind.depth(engine),
+                        kind.parent(engine).unwrap().depth(engine) + 1
+                    );
                     assert!(keys.insert(NodeId::new(profile, kind, engine).key()));
                 }
             }
@@ -2365,45 +2311,37 @@ mod tests {
             ..Branch::default()
         };
         for (engine, expected, has_server) in [
-            (
-                Engine::Postgres,
-                &[
-                    "Tables",
-                    "Views",
-                    "Materialized Views",
-                    "Routines",
-                    "Sequences",
-                    "Types",
-                ][..],
-                true,
-            ),
-            (
-                Engine::Mysql,
-                &["Tables", "Views", "Routines", "Triggers", "Events"],
-                true,
-            ),
-            (
-                Engine::SqlServer,
-                &["Tables", "Views", "Routines", "Sequences", "Types"],
-                true,
-            ),
-            (
-                Engine::Sqlite,
-                &["Tables", "Views", "Indexes", "Triggers"],
-                false,
-            ),
+            (Engine::Postgres, &["Tables"][..], false),
+            (Engine::Mysql, &["Tables"], false),
+            (Engine::SqlServer, &["Tables"], true),
+            (Engine::Sqlite, &["Tables"], true),
             (Engine::Mongo, &["Collections", "Views"], false),
             (Engine::Redis, &["Keys"], false),
         ] {
             let rows = branch_rows(default_expansion(), engine, true, &ready).collect::<Vec<_>>();
             assert_eq!(rows.first(), Some(&Profile));
-            assert!(rows.contains(&DatabaseObjects));
+            let nested = matches!(engine, Engine::SqlServer | Engine::Postgres);
+            assert_eq!(rows.contains(&NodeKind::Database), nested);
+            assert_eq!(rows.contains(&DatabaseObjects), nested);
+            assert_eq!(
+                Namespace.parent(engine),
+                Some(if nested { NodeKind::Database } else { Profile })
+            );
+            if nested {
+                assert_eq!(rows[1], NodeKind::Database);
+                assert_eq!(rows[2], Namespace);
+                assert_eq!(DatabaseObjects.parent(engine), Some(NodeKind::Database));
+                assert!(
+                    rows.iter().position(|n| *n == DatabaseObjects)
+                        > rows.iter().position(|n| *n == Object)
+                );
+            }
             assert!(rows.contains(&QueryFiles));
             assert_eq!(rows.contains(&ServerObjects), has_server);
             let names = rows
                 .iter()
                 .filter_map(|row| match row {
-                    CatalogFolder(category) if row.parent() == Some(Namespace) => {
+                    CatalogFolder(category) if row.parent(engine) == Some(Namespace) => {
                         Some(category.name(engine))
                     }
                     _ => None,
@@ -2411,7 +2349,7 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(names, expected, "{}", engine.name());
             assert!(rows.contains(&Object));
-            assert_eq!(Object.parent(), Some(CatalogFolder(Category::Data)));
+            assert_eq!(Object.parent(engine), Some(CatalogFolder(Category::Data)));
 
             let unloaded = Branch::default();
             let loading =
@@ -2420,7 +2358,7 @@ mod tests {
             assert!(loading.contains(&QueryFiles));
             assert!(!loading.contains(&Object));
             assert_eq!(loading.contains(&ServerObjects), has_server);
-            assert_eq!(DatabaseObjects.item_count(engine, true, &unloaded, 1), None);
+            assert!(!loading.contains(&DatabaseObjects));
         }
     }
 
@@ -2444,33 +2382,64 @@ mod tests {
         let scoped = rows(expansion, true);
         assert!(scoped.contains(&Namespace));
         assert!(scoped.contains(&CatalogFolder(Category::Data)));
-        assert!(scoped.contains(&CatalogFolder(Category::UsersAndRoles)));
+        assert!(!scoped.contains(&CatalogFolder(Category::UsersAndRoles)));
         assert!(!scoped.contains(&Object));
         assert!(!scoped.contains(&Query));
         let outside = rows(expansion, false);
         assert!(!outside.contains(&Namespace));
         assert!(outside.contains(&Status));
-        assert!(outside.contains(&CatalogFolder(Category::UsersAndRoles)));
+        assert!(!outside.contains(&CatalogFolder(Category::UsersAndRoles)));
+        expansion[Folder::DatabaseObjects.index()] = true;
+        assert!(rows(expansion, true).contains(&CatalogFolder(Category::Extensions)));
         expansion[Folder::DatabaseObjects.index()] = false;
+        assert!(rows(expansion, true).contains(&Namespace));
+        assert!(!rows(expansion, true).contains(&CatalogFolder(Category::Extensions)));
+        expansion[Folder::Database.index()] = false;
         assert!(!rows(expansion, true).contains(&Namespace));
-        assert!(rows(expansion, true).contains(&ServerObjects));
+        assert!(!rows(expansion, true).contains(&DatabaseObjects));
+        assert!(!rows(expansion, true).contains(&ServerObjects));
         expansion[Folder::Profile.index()] = false;
         assert_eq!(rows(expansion, true), [Profile]);
 
-        assert_eq!(DatabaseObjects.item_count(engine, true, &ready, 3), Some(2));
+        assert_eq!(DatabaseObjects.item_count(3), None);
+        assert_eq!(ServerObjects.item_count(3), None);
+        assert_eq!(CatalogFolder(Category::Data).item_count(3), Some(3));
+        assert_eq!(CatalogFolder(Category::Views).item_count(3), Some(0));
+    }
+
+    #[test]
+    fn file_hints_show_the_relative_path_and_hide_external_directories() {
+        use std::path::Path;
+        let root = Path::new("workspace/queries");
         assert_eq!(
-            DatabaseObjects.item_count(engine, false, &ready, 0),
-            Some(0)
-        );
-        assert_eq!(ServerObjects.item_count(engine, true, &ready, 3), Some(2));
-        assert_eq!(
-            CatalogFolder(Category::Data).item_count(engine, true, &ready, 3),
-            Some(3)
+            super::query_path_hint(&root.join("reports/Query.SQL"), Some(root)).as_deref(),
+            Some("../reports/Query.SQL")
         );
         assert_eq!(
-            CatalogFolder(Category::Views).item_count(engine, true, &ready, 3),
-            Some(0)
+            super::query_path_hint(Path::new("private/Query.SQL"), Some(root)).as_deref(),
+            Some("…/Query.SQL")
         );
+    }
+
+    #[test]
+    fn sqlite_engine_objects_belong_to_the_connection() {
+        let mut expansion = default_expansion();
+        expansion[Folder::ServerObjects.index()] = true;
+        let rows =
+            branch_rows(expansion, Engine::Sqlite, true, &Branch::default()).collect::<Vec<_>>();
+        let server = rows
+            .iter()
+            .position(|r| *r == NodeKind::ServerObjects)
+            .unwrap();
+        let children = rows[server + 1..]
+            .iter()
+            .take_while(|node| node.parent(Engine::Sqlite) == Some(NodeKind::ServerObjects))
+            .map(|node| match node {
+                NodeKind::CatalogFolder(c) => c.name(Engine::Sqlite),
+                _ => unreachable!(),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(children, ["Collations", "Modules", "Routines"]);
     }
 
     #[test]
@@ -2485,9 +2454,27 @@ mod tests {
         expansion[Folder::ServerObjects.index()] = true;
         let list =
             |expanded, scope| branch_rows(expanded, engine, scope, &ready).collect::<Vec<_>>();
+        assert!(list(expansion, true).contains(&DatabaseObjects));
+        assert!(!list(expansion, true).contains(&CatalogFolder(Category::Assemblies)));
+        expansion[Folder::DatabaseObjects.index()] = true;
         let default_rows = list(expansion, true);
-        assert_eq!(DatabaseObjects.item_count(engine, true, &ready, 1), Some(4));
-        assert_eq!(ServerObjects.item_count(engine, true, &ready, 1), Some(3));
+        assert_eq!(ServerObjects.parent(engine), Some(NodeKind::Profile));
+        assert_eq!(NodeKind::QueryFiles.parent(engine), Some(NodeKind::Profile));
+        let mut closed = expansion;
+        closed[Folder::Database.index()] = false;
+        assert_eq!(
+            list(closed, true),
+            [
+                NodeKind::Profile,
+                NodeKind::Database,
+                ServerObjects,
+                CatalogFolder(Category::Collations),
+                CatalogFolder(Category::LinkedServers),
+                CatalogFolder(Category::ServerPrincipals),
+                NodeKind::QueryFiles,
+                NodeKind::Query
+            ]
+        );
         for &category in Category::database(engine)
             .iter()
             .chain(Category::server(engine))
@@ -2497,7 +2484,15 @@ mod tests {
             assert!(count > 0 && count <= Category::MAX_ITEMS);
             assert!(default_rows.contains(&folder));
             assert!(!default_rows.contains(&CatalogItem(category, 0)));
-            assert_eq!(folder.item_count(engine, true, &ready, 1), Some(count));
+            assert_eq!(folder.item_count(1), Some(count));
+            assert_eq!(
+                folder.parent(engine),
+                Some(if category.is_server() {
+                    ServerObjects
+                } else {
+                    DatabaseObjects
+                })
+            );
             expansion[Folder::Catalog(category).index()] = true;
             let expanded = list(expansion, true);
             let start = expanded.iter().position(|kind| *kind == folder).unwrap() + 1;

@@ -18,8 +18,13 @@ NOTICES = {
     "LICENSE-SYNTAX": ROOT / "packaging/macos/LICENSE-SYNTAX",
     "LICENSE-JETBRAINS-MONO": ROOT / "assets/fonts/OFL.txt",
     "NOTICE-DATABASE-LOGOS.md": ROOT / "assets/database-logos/NOTICE.md",
+    "NOTICE-THEMES": ROOT / "assets/themes/NOTICE.txt",
 }
 LICENSE_FILES = {**NOTICES, "LICENSE": ROOT / "LICENSE"}
+THEME_FILES = {
+    f"themes/bearded/{name}": ROOT / "assets/themes/bearded" / name
+    for name in ("catalog.json", "LICENSE", "NOTICE.txt", "upstream-source.tar.gz")
+}
 TARGETS = ("macos-arm64", "macos-x86_64", "ubuntu-amd64", "windows-x64")
 
 
@@ -36,10 +41,11 @@ def sha256(path):
 
 
 def verify_mac(app, arch, version):
+    resources = {**THEME_FILES, "LICENSE-GPUI-KIT": ROOT / "vendor/gpui-kit/LICENSE-APACHE"}
     expected = {
         "Contents/MacOS/datastudio", "Contents/Info.plist",
         "Contents/Resources/DataStudio.icns", "Contents/_CodeSignature/CodeResources",
-        *("Contents/Resources/" + notice for notice in NOTICES),
+        *("Contents/Resources/" + resource for resource in (*NOTICES, *resources)),
     }
     paths = list(app.rglob("*"))
     allowed_dirs = {str(parent) for name in expected for parent in Path(name).parents if parent != Path(".")}
@@ -57,6 +63,9 @@ def verify_mac(app, arch, version):
             or output("xcrun", "lipo", "-archs", binary) != arch):
         raise ValueError("Unexpected candidate identity, minimum macOS version, version or architecture")
     subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
+    for name, source in resources.items():
+        if sha256(app / "Contents/Resources" / name) != sha256(source):
+            raise ValueError("App resource differs from the source: " + name)
     return sha256(binary)
 
 
@@ -89,7 +98,7 @@ def verify_pe(binary):
 
 def package_windows(binary, archive, work):
     verify_pe(binary)
-    files = {"DataStudio.exe": binary, **LICENSE_FILES}
+    files = {"DataStudio.exe": binary, **LICENSE_FILES, **THEME_FILES}
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as package:
         for name, source in files.items():
             package.write(source, "DataStudio/" + name)
@@ -120,6 +129,10 @@ def package_deb(binary, archive, work, version, *, release=False):
     docs.mkdir(parents=True)
     for name, source in LICENSE_FILES.items():
         shutil.copyfile(source, docs / name)
+    for name, source in THEME_FILES.items():
+        destination = tree / "usr/share/datastudio" / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, destination)
     # Debian slim installations retain copyright even when other docs are excluded.
     with (docs / "copyright").open("wb") as copyright_file:
         for name, source in LICENSE_FILES.items():

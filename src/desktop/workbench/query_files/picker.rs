@@ -1,9 +1,9 @@
 mod matching;
 mod placement;
 
-use self::matching::{fold, highlights, rank, terms};
+use self::matching::{Rank, Term, fold, highlights, path_key, rank, terms};
 use self::placement::Placement;
-use super::super::{NodeKind, explorer::query_file_icon};
+use super::super::{NodeKind, QuickOpen, explorer::query_file_icon};
 use super::{Engine, QueryId, Tab, Workbench, query};
 use crate::desktop::{
     chrome::{EngineIcon, ExplorerIcon, hover_hint},
@@ -12,20 +12,20 @@ use crate::desktop::{
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme, Icon, Selectable, Sizable, WindowExt,
-        button::{Button, ButtonVariants},
+        ActiveTheme, Icon, Sizable, WindowExt,
+        button::ButtonVariants,
         dialog::DialogEntrance,
         input::{Escape, Input, InputEvent, InputState, MoveDown, MoveUp},
         label::Label,
-        list::ListItem,
     },
     prelude::FluentBuilder,
     *,
 };
 use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-const ROW_HEIGHT: Pixels = px(28.);
+const ROW_HEIGHT: Pixels = px(34.);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum SearchScope {
@@ -60,7 +60,7 @@ enum Item {
     Console(Option<PathBuf>),
     File(QueryId, PathBuf),
     Folder(QueryId, PathBuf),
-    Database(NodeKind, String),
+    Database(NodeKind, SharedString),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,12 +73,13 @@ struct Target {
 #[derive(PartialEq, Eq)]
 struct SearchEntry {
     target: Target,
-    name: String,
+    name: SharedString,
     kind: &'static str,
     icon: Option<ExplorerIcon>,
     location: String,
     reference: String,
     name_search: String,
+    name_mask: u32,
     path_search: String,
 }
 
@@ -106,23 +107,40 @@ impl SearchEntry {
             || format!("{location} · {name}"),
             |path| path.display().to_string(),
         );
-        Self::new(target, name, kind, Some(icon), location, reference)
+        Self::new(target, name.into(), kind, Some(icon), location, reference)
+    }
+
+    fn rank(&self, terms: &[Term<'_>]) -> Option<Rank> {
+        rank(&self.name_search, &self.path_search, self.name_mask, terms)
+    }
+
+    fn short_location(&self) -> String {
+        // Keep the connection and innermost schema visible. The tooltip,
+        // status line and search index keep the complete original reference.
+        if matches!(self.target.item, Item::Database(..))
+            && let Some((connection, rest)) = self.location.split_once(" · ")
+            && let Some((engine, path)) = rest.split_once(" · ")
+            && engine == self.target.engine.name()
+        {
+            let path = path.strip_suffix(" · Tables").unwrap_or(path);
+            return format!("{connection} › {}", path.replace(" · ", " › "));
+        }
+        self.location.replace(" · ", " › ")
     }
 
     fn new(
         target: Target,
-        name: String,
+        name: SharedString,
         kind: &'static str,
         icon: Option<ExplorerIcon>,
         location: String,
         reference: String,
     ) -> Self {
+        let name_search = fold(&name);
         Self {
-            name_search: fold(&name),
-            path_search: fold(&format!(
-                "{kind} {location} {reference} {}",
-                reference.replace(" · ", ".")
-            )),
+            name_mask: matching::letter_mask(&name_search),
+            name_search,
+            path_search: path_key(kind, &location, &reference),
             name,
             kind,
             icon,
@@ -133,6 +151,26 @@ impl SearchEntry {
     }
 }
 
+fn filter_entries(
+    entries: &[SearchEntry],
+    scope: SearchScope,
+    terms: &[Term<'_>],
+    matches: &mut Vec<(Rank, usize)>,
+) {
+    matches.clear();
+    for (index, entry) in entries.iter().enumerate() {
+        if scope.includes(&entry.target.item)
+            && let Some(score) = entry.rank(terms)
+        {
+            matches.push((score, index));
+        }
+    }
+    // Entries are already in browse order, including the active connection.
+    if !terms.is_empty() {
+        matches.sort_unstable();
+    }
+}
+
 struct QuickOpenPicker {
     owner: WeakEntity<Workbench>,
     input: Entity<InputState>,
@@ -140,7 +178,8 @@ struct QuickOpenPicker {
     search: String,
     scope: SearchScope,
     refreshing_files: bool,
-    matches: Vec<usize>,
+    source_stamp: u64,
+    matches: Vec<(Rank, usize)>,
     selected: usize,
     scroll: UniformListScrollHandle,
     drag_grab: Point<Pixels>,
@@ -152,12 +191,13 @@ impl QuickOpenPicker {
     fn new(owner: &Entity<Workbench>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Search files, folders, and database objects")
+                .placeholder("Search by name, initials, or path")
                 .validate(|value, _| value.len() <= 1024)
         });
         let entries = owner.read(cx).quick_open_entries();
         let refreshing_files = owner.read(cx).refreshing_search_files();
-        let matches = (0..entries.len()).collect();
+        let matches = (0..entries.len()).map(|i| (Rank::default(), i)).collect();
+        let source_stamp = owner.read(cx).quick_open_stamp();
         Self {
             owner: owner.downgrade(),
             _input: cx.subscribe_in(&input, window, |picker, _, event, window, cx| match event {
@@ -169,7 +209,7 @@ impl QuickOpenPicker {
                     secondary: false,
                     shift: false,
                 } => {
-                    if let Some(&index) = picker.matches.get(picker.selected) {
+                    if let Some(&(_, index)) = picker.matches.get(picker.selected) {
                         picker.open(picker.entries[index].target.clone(), window, cx);
                     }
                 }
@@ -178,18 +218,19 @@ impl QuickOpenPicker {
             _entries: cx.observe(owner, |picker, owner, cx| {
                 let view = owner.read(cx);
                 let refreshing = view.refreshing_search_files();
-                let entries = view.quick_open_entries();
-                if picker.refreshing_files != refreshing {
-                    picker.refreshing_files = refreshing;
-                    cx.notify();
-                }
-                if entries != picker.entries {
+                let busy_changed = picker.refreshing_files != refreshing;
+                picker.refreshing_files = refreshing;
+                let stamp = view.quick_open_stamp();
+                if stamp != picker.source_stamp {
+                    picker.source_stamp = stamp;
                     let previous = picker
                         .matches
                         .get(picker.selected)
-                        .map(|&index| picker.entries[index].target.clone());
-                    picker.entries = entries;
+                        .map(|&(_, index)| picker.entries[index].target.clone());
+                    picker.entries = view.quick_open_entries();
                     picker.filter(previous.as_ref(), cx);
+                } else if busy_changed {
+                    cx.notify();
                 }
             }),
             input,
@@ -198,6 +239,7 @@ impl QuickOpenPicker {
             scope: SearchScope::default(),
             refreshing_files,
             matches,
+            source_stamp,
             selected: 0,
             scroll: UniformListScrollHandle::new(),
             drag_grab: Point::default(),
@@ -206,21 +248,11 @@ impl QuickOpenPicker {
 
     fn filter(&mut self, previous: Option<&Target>, cx: &mut Context<Self>) {
         let terms: Vec<_> = terms(&self.search).collect();
-        let mut ranked: Vec<_> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| self.scope.includes(&entry.target.item))
-            .filter_map(|(index, entry)| {
-                Some((rank(&entry.name_search, &entry.path_search, &terms)?, index))
-            })
-            .collect();
-        ranked.sort_unstable();
-        self.matches = ranked.into_iter().map(|(_, index)| index).collect();
+        filter_entries(&self.entries, self.scope, &terms, &mut self.matches);
         let preserved = previous.and_then(|target| {
             self.matches
                 .iter()
-                .position(|&index| &self.entries[index].target == target)
+                .position(|&(_, index)| &self.entries[index].target == target)
         });
         self.selected = preserved.unwrap_or(0);
         if !self.matches.is_empty() {
@@ -313,14 +345,11 @@ impl QuickOpenPicker {
         let owner = cx.weak_entity();
         div()
             .flex()
-            .h(px(38.))
-            .px_2()
+            .h(px(41.))
+            .px(px(12.))
             .items_center()
             .gap_1()
             .flex_shrink_0()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().title_bar)
             .child(
                 div()
                     .id("quick-open-drag-handle")
@@ -339,7 +368,7 @@ impl QuickOpenPicker {
                     .child(
                         div()
                             .truncate()
-                            .text_sm()
+                            .text_size(px(14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Quick Open"),
                     )
@@ -366,44 +395,69 @@ impl QuickOpenPicker {
                     )),
             )
             .child(
-                Button::new("reset-quick-open-position")
+                crate::desktop::dialog::action_button("reset-quick-open-position")
                     .ghost()
-                    .small()
+                    .w(px(72.))
                     .icon(IconName::LocateFixed)
-                    .label("Reset position")
+                    .label("Reset")
+                    .accessibility_label("Reset position")
                     .on_click(cx.listener(|picker, _, window, cx| {
                         picker.set_position(None, window, cx);
                         picker.focus_search(window, cx);
                     })),
             )
             .child(
-                Button::new("close-quick-open")
+                crate::desktop::dialog::action_button("close-quick-open")
                     .ghost()
-                    .small()
+                    .outline()
+                    .w(px(40.))
+                    .h(px(23.))
+                    .text_size(px(12.))
                     .label("Esc")
                     .accessibility_label("Close Quick Open")
                     .on_click(|_, window, cx| window.close_dialog(cx)),
             )
     }
 
-    fn scope_controls(&self, cx: &Context<Self>) -> Div {
-        div().flex().items_center().gap_1().children(
-            [
-                (SearchScope::All, "All items"),
-                (SearchScope::Files, "Files"),
-                (SearchScope::Folders, "Folders"),
-                (SearchScope::Database, "Database"),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(index, (scope, label))| {
-                let selected = self.scope == scope;
-                Button::new(("quick-open-scope", index))
-                    .ghost()
-                    .small()
-                    .label(label)
-                    .selected(selected)
-                    .toggled(selected)
+    fn scope_controls(&self, compact: bool, cx: &Context<Self>) -> Div {
+        let count = self.matches.len();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .children(
+                [
+                    (SearchScope::All, "All items"),
+                    (SearchScope::Files, "Files"),
+                    (SearchScope::Folders, "Folders"),
+                    (SearchScope::Database, "Database"),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(index, (scope, label))| {
+                    let selected = self.scope == scope;
+                    crate::desktop::chrome::flat_button(
+                        ("quick-open-scope", index),
+                        label,
+                        true,
+                        cx.theme(),
+                    )
+                    .h(px(26.))
+                    .px(px(if compact { 5. } else { 10. }))
+                    .text_size(px(13.))
+                    .child(label)
+                    .aria_toggled(if selected {
+                        accesskit::Toggled::True
+                    } else {
+                        accesskit::Toggled::False
+                    })
+                    .when(!selected, |b| {
+                        b.hover(|style| style.bg(cx.theme().button_hover))
+                            .active(|style| style.bg(cx.theme().button_active))
+                    })
+                    .when(selected, |b| {
+                        b.bg(cx.theme().selection).text_color(cx.theme().foreground)
+                    })
                     .on_click(cx.listener(move |picker, _, window, cx| {
                         if picker.scope != scope {
                             picker.scope = scope;
@@ -411,58 +465,118 @@ impl QuickOpenPicker {
                         }
                         picker.focus_search(window, cx);
                     }))
-            }),
-        )
+                }),
+            )
+            .child(div().flex_1())
+            .when(!compact, |bar| {
+                bar.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(if count == 1 {
+                            "1 result".into()
+                        } else {
+                            format!("{count} results")
+                        }),
+                )
+            })
     }
 
-    fn row(&self, row: usize, cx: &Context<Self>) -> ListItem {
-        let entry = &self.entries[self.matches[row]];
+    fn row(
+        &self,
+        row: usize,
+        terms: &[Term<'_>],
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let entry = &self.entries[self.matches[row].1];
         let target = entry.target.clone();
         let selected = row == self.selected;
         let icon = entry.icon.map_or_else(
             || EngineIcon(target.engine).into_any_element(),
             |icon| icon.glyph(cx.theme().mode.is_dark(), selected),
         );
-        let terms: Vec<_> = terms(&self.search).collect();
+        let secondary = if selected {
+            cx.theme().foreground
+        } else {
+            cx.theme().muted_foreground
+        };
         let highlight = HighlightStyle {
-            color: Some(cx.theme().info),
-            font_weight: Some(FontWeight::SEMIBOLD),
+            color: Some(if selected {
+                cx.theme().foreground
+            } else {
+                cx.theme().info
+            }),
+            font_weight: Some(FontWeight::BOLD),
             ..Default::default()
         };
-        let ranges = highlights(&entry.name, &entry.name_search, &terms);
+        let ranges = highlights(&entry.name, &entry.name_search, &entry.path_search, terms);
         let name = StyledText::new(entry.name.clone())
             .with_highlights(ranges.into_iter().map(|range| (range, highlight)));
         hover_hint(
-            ListItem::new(("quick-open-match", row))
+            div()
+                .id(("quick-open-match", row))
                 .role(Role::ListItem)
-                .accessibility_label(format!(
+                .aria_label(format!(
                     "{}, {}, {}",
                     entry.kind, entry.name, entry.location
                 ))
-                .selected(selected)
                 .aria_selected(selected)
-                .rounded(px(4.))
-                .px_2()
-                .py_0()
+                .rounded(px(5.))
+                .px(px(10.))
                 .w_full()
                 .h(ROW_HEIGHT)
+                .flex()
+                .items_center()
+                .gap(px(9.))
+                .cursor_pointer()
+                .when_else(
+                    selected,
+                    |d| d.bg(cx.theme().selection),
+                    |d| d.hover(|h| h.bg(cx.theme().list_hover)),
+                )
                 .child(
                     div()
+                        .w(px(17.))
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .justify_center()
+                        .child(icon),
+                )
+                .child(
+                    div()
                         .min_w_0()
-                        .child(icon)
-                        .child(div().min_w_0().truncate().text_sm().child(name))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .max_w(relative(0.56))
-                                .truncate()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(entry.location.clone()),
-                        ),
+                        .when_else(compact, |n| n.flex_1(), |n| n.w(relative(0.34)))
+                        .truncate()
+                        .text_ellipsis_middle()
+                        .text_size(px(13.5))
+                        .child(name),
+                )
+                .when(!compact, |d| {
+                    d.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_ellipsis_middle()
+                            .text_size(px(12.))
+                            .text_color(secondary)
+                            .child(entry.short_location()),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.75))
+                        .text_color(secondary)
+                        .max_w(px(105.))
+                        .truncate()
+                        .child(match entry.kind {
+                            "Catalog group" => "Group",
+                            "Query console" => "Console",
+                            kind => kind,
+                        }),
                 )
                 .on_click(cx.listener(move |picker, _, window, cx| {
                     picker.open(target.clone(), window, cx);
@@ -475,16 +589,18 @@ impl QuickOpenPicker {
 
 impl Render for QuickOpenPicker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let compact = self.placement(window, cx).bounds.size.width < px(465.);
         let input_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
         let selected_path = self
             .matches
             .get(self.selected)
-            .map(|&index| self.entries[index].reference.clone());
+            .map(|&(_, index)| self.entries[index].reference.clone());
         let refreshing = self.refreshing_files && self.scope != SearchScope::Database;
         let show_keys =
             !refreshing && selected_path.is_some() && window.viewport_size().width >= px(480.);
         div()
             .id("quick-open-picker")
+            .key_context("QuickOpenPicker")
             .role(Role::Group)
             .aria_label("Quick Open")
             .aria_description("Drag the header to move Quick Open inside this window.")
@@ -496,6 +612,10 @@ impl Render for QuickOpenPicker {
                 picker.move_selection(true, window, cx);
             }))
             .capture_action(cx.listener(|_, _: &Escape, window, cx| {
+                cx.stop_propagation();
+                window.close_dialog(cx);
+            }))
+            .capture_action(cx.listener(|_, _: &QuickOpen, window, cx| {
                 cx.stop_propagation();
                 window.close_dialog(cx);
             }))
@@ -511,12 +631,17 @@ impl Render for QuickOpenPicker {
                     .flex()
                     .flex_col()
                     .flex_shrink_0()
-                    .px_2()
-                    .py_2()
-                    .gap_2()
+                    .px(px(13.))
+                    .pt(px(4.))
+                    .pb(px(10.))
+                    .gap(px(9.))
                     .child(
                         Input::new(&self.input)
                             .aria_label("Search workspace")
+                            .large()
+                            .text_size(px(14.))
+                            .bg(cx.theme().background)
+                            .cleanable(true)
                             .focus_bordered(false)
                             .border_color(if input_focused {
                                 cx.theme().primary
@@ -524,27 +649,62 @@ impl Render for QuickOpenPicker {
                                 cx.theme().border
                             })
                             .prefix(
-                                Icon::new(IconName::Search).text_color(cx.theme().muted_foreground),
+                                Icon::new(IconName::Search)
+                                    .size(px(17.))
+                                    .text_color(cx.theme().muted_foreground),
                             ),
                     )
-                    .child(self.scope_controls(cx)),
+                    .child(self.scope_controls(compact, cx)),
             )
             .when(self.matches.is_empty(), |view| {
                 view.child(
-                    div().flex_1().min_h_0().px_4().py_2().child(
-                        Label::new(if refreshing {
-                            "Looking for workspace files…"
-                        } else {
-                            "No items match this search"
-                        })
-                        .text_color(cx.theme().muted_foreground),
-                    ),
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.))
+                        .px_3()
+                        .overflow_hidden()
+                        .child(
+                            Icon::new(IconName::Search)
+                                .size(px(22.))
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            Label::new(if refreshing {
+                                "Looking for workspace files…"
+                            } else if self.entries.is_empty() {
+                                "No workspace items yet"
+                            } else {
+                                "No matching items"
+                            })
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .when(!refreshing, |panel| {
+                            panel.child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(if self.entries.is_empty() {
+                                        "Open a connection or try sample data."
+                                    } else if self.scope != SearchScope::All {
+                                        "Try All items or a shorter name."
+                                    } else {
+                                        "Try part of a name, its initials, or a schema."
+                                    }),
+                            )
+                        }),
                 )
             })
             .when(!self.matches.is_empty(), |view| {
                 view.child(
                     div()
                         .id("quick-open-list")
+                        .pb(px(6.))
                         .role(Role::List)
                         .flex_1()
                         .min_h_0()
@@ -554,9 +714,14 @@ impl Render for QuickOpenPicker {
                             uniform_list(
                                 "quick-open-matches",
                                 self.matches.len(),
-                                cx.processor(|picker, range: std::ops::Range<usize>, _, cx| {
-                                    range.map(|row| picker.row(row, cx)).collect()
-                                }),
+                                cx.processor(
+                                    move |picker, range: std::ops::Range<usize>, _, cx| {
+                                        let words: Vec<_> = terms(&picker.search).collect();
+                                        range
+                                            .map(|row| picker.row(row, &words, compact, cx))
+                                            .collect()
+                                    },
+                                ),
                             )
                             .size_full()
                             .track_scroll(&self.scroll),
@@ -565,15 +730,15 @@ impl Render for QuickOpenPicker {
             })
             .child(
                 div()
-                    .h(px(29.))
-                    .px_3()
+                    .h(px(36.))
+                    .px(px(13.))
                     .flex()
                     .items_center()
                     .gap_3()
                     .flex_shrink_0()
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .text_xs()
+                    .text_size(px(12.))
                     .text_color(cx.theme().muted_foreground)
                     .when_some(
                         if refreshing {
@@ -593,7 +758,7 @@ impl Render for QuickOpenPicker {
                         },
                     )
                     .when(show_keys, |footer| {
-                        footer.child(div().flex_shrink_0().child("↑ ↓ Select    ↵ Open"))
+                        footer.child(div().flex_shrink_0().child("↑ ↓  Select     ↵  Open"))
                     }),
             )
     }
@@ -622,7 +787,11 @@ impl Workbench {
                 });
                 let picker = cx.new(|cx| QuickOpenPicker::new(&owner, window, cx));
                 let focus = picker.read(cx).input.read(cx).focus_handle(cx);
-                window.open_dialog(cx, move |dialog, window, cx| {
+                let opening = std::cell::Cell::new(true);
+                crate::desktop::dialog::open(window, cx, move |dialog, window, cx| {
+                    if opening.replace(false) {
+                        focus.focus(window, cx);
+                    }
                     let placement = picker.read(cx).placement(window, cx);
                     dialog
                         .width(placement.bounds.size.width)
@@ -640,7 +809,6 @@ impl Workbench {
                         .on_ok(|_, _, _| false)
                         .child(picker.clone())
                 });
-                window.on_next_frame(move |window, cx| focus.focus(window, cx));
             });
         });
     }
@@ -649,6 +817,44 @@ impl Workbench {
         self.profiles
             .iter()
             .any(|profile| profile.query_files.refreshing())
+    }
+
+    // A hint for invalidating the open dialog only. Opening always checks
+    // the original identity against the current visible catalog or file list.
+    fn quick_open_stamp(&self) -> u64 {
+        let mut state = DefaultHasher::new();
+        self.active.hash(&mut state);
+        self.profiles.len().hash(&mut state);
+        for profile in &self.profiles {
+            let engine = profile.draft.engine;
+            (
+                engine as usize,
+                profile.draft.value(super::Field::Name),
+                profile.folder.as_ref().map(|folder| folder.path()),
+            )
+                .hash(&mut state);
+            profile.hash_search_catalog(&mut state);
+            let draft = profile.query_draft();
+            let files = &profile.query_files;
+            (
+                draft.query_listed(),
+                draft.file_label(engine),
+                draft.file_path(),
+                draft.file_path().is_some_and(|path| files.is_missing(path)),
+            )
+                .hash(&mut state);
+            for (id, entry) in files.listed() {
+                (
+                    id,
+                    &entry.path,
+                    entry.folder,
+                    entry.engine.map(|e| e as usize),
+                    files.is_missing(&entry.path),
+                )
+                    .hash(&mut state);
+            }
+        }
+        state.finish()
     }
 
     fn quick_open_entries(&self) -> Vec<SearchEntry> {
@@ -715,9 +921,10 @@ impl Workbench {
                 ));
             }
             matches.extend(profile.searchable_catalog().map(|item| {
+                let label: SharedString = item.name.to_owned().into();
                 SearchEntry::new(
-                    target(Item::Database(item.node, item.name.to_owned())),
-                    item.name.to_owned(),
+                    target(Item::Database(item.node, label.clone())),
+                    label,
                     item.kind,
                     item.icon,
                     item.location,
@@ -726,15 +933,27 @@ impl Workbench {
             }));
         }
         let active = self.active;
+        // Keep work people can open above metadata on an empty search.
+        let priority = |entry: &SearchEntry| match entry.target.item {
+            Item::Console(..) | Item::File(..) => 0,
+            Item::Folder(..) => 2,
+            Item::Database(..) => match entry.kind {
+                "Table" | "View" | "Collection" | "Keyspace" => 1,
+                "Connection" | "Database" | "Schema" => 3,
+                _ => 4,
+            },
+        };
         matches.sort_by(|a, b| {
             (
                 Some(a.target.profile) != active,
+                priority(a),
                 &a.name_search,
                 &a.path_search,
                 a.target.profile,
             )
                 .cmp(&(
                     Some(b.target.profile) != active,
+                    priority(b),
                     &b.name_search,
                     &b.path_search,
                     b.target.profile,
@@ -757,10 +976,7 @@ impl Workbench {
         };
 
         if let Item::Database(node, ref name) = target.item {
-            if profile
-                .searchable_catalog()
-                .any(|item| item.node == node && item.name == name)
-            {
+            if profile.matches_search_target(node, name) {
                 self.open_search_catalog_item(target.profile, node, window, cx);
             } else {
                 window.show_toast(
@@ -828,8 +1044,41 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::{
-        Engine, Item, NodeKind, Path, QueryId, SearchEntry, SearchScope, Target, rank, terms,
+        Engine, Item, NodeKind, Path, QueryId, SearchEntry, SearchScope, Target, Term, terms,
     };
+
+    #[test]
+    fn ranking_keeps_duplicate_targets_and_reuses_storage() {
+        let entries = ["customers_archive", "customers", "customers"].map(|name| {
+            SearchEntry::new(
+                Target {
+                    profile: 0,
+                    engine: Engine::SqlServer,
+                    item: Item::Database(NodeKind::Object, name.into()),
+                },
+                name.into(),
+                "Table",
+                None,
+                "Dev · Microsoft SQL Server · Store · dbo · Tables".into(),
+                format!("Store.dbo.{name}"),
+            )
+        });
+        assert_eq!(entries[1].short_location(), "Dev › Store › dbo");
+        let mut matches = Vec::new();
+        super::filter_entries(
+            &entries,
+            SearchScope::All,
+            &[Term::new("customers")],
+            &mut matches,
+        );
+        assert_eq!(matches.iter().map(|m| m.1).collect::<Vec<_>>(), [1, 2, 0]);
+        let capacity = matches.capacity();
+        super::filter_entries(&entries, SearchScope::Files, &[], &mut matches);
+        assert!(matches.is_empty());
+        assert_eq!(matches.capacity(), capacity);
+        super::filter_entries(&entries, SearchScope::Database, &[], &mut matches);
+        assert_eq!(matches.iter().map(|m| m.1).collect::<Vec<_>>(), [0, 1, 2]);
+    }
 
     #[test]
     fn search_scopes_include_only_the_requested_kinds() {
@@ -874,7 +1123,7 @@ mod tests {
             "table customers",
         ] {
             let terms: Vec<_> = terms(needle).collect();
-            assert!(rank(&entry.name_search, &entry.path_search, &terms).is_some());
+            assert!(entry.rank(&terms).is_some());
         }
     }
 
@@ -910,28 +1159,19 @@ mod tests {
         assert_eq!(monthly.location, "Local · queries/Monthly");
         assert_eq!(yearly.location, "Local · queries/Yearly");
         assert_eq!(folder.location, "Local · queries");
-        assert!(
-            rank(&folder.name_search, &folder.path_search, &["yearly"])
-                < rank(&yearly.name_search, &yearly.path_search, &["yearly"])
-        );
+        assert!(folder.rank(&[Term::new("yearly")]) < yearly.rank(&[Term::new("yearly")]));
         let path_terms: Vec<_> = terms(" /yearly// port ").collect();
-        assert_eq!(path_terms, ["yearly", "port"]);
-        assert!(rank(&yearly.name_search, &yearly.path_search, &path_terms).is_some());
+        assert_eq!(path_terms.len(), 2);
+        assert!(yearly.rank(&path_terms).is_some());
         assert!(
-            rank(
-                &yearly.name_search,
-                &yearly.path_search,
-                &["yearly", "port"]
-            )
-            .is_some()
+            yearly
+                .rank(&[Term::new("yearly"), Term::new("port")])
+                .is_some()
         );
         assert!(
-            rank(
-                &monthly.name_search,
-                &monthly.path_search,
-                &["yearly", "port"]
-            )
-            .is_none()
+            monthly
+                .rank(&[Term::new("yearly"), Term::new("port")])
+                .is_none()
         );
     }
 }

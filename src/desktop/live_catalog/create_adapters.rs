@@ -13,8 +13,12 @@ use tiberius::{Client, error::Error as TdsError};
 use tokio::{net::TcpStream, sync::Semaphore};
 use tokio_util::compat::Compat;
 
+// Tests on independent fixtures share the same process-wide write permit.
+#[cfg(all(test, unix))]
+pub(super) static SQLITE_WRITE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 // SQLite allows one writer. The same file can also appear under two profiles.
-static SQLITE_WRITER: Semaphore = Semaphore::const_new(1);
+pub(super) static SQLITE_WRITER: Semaphore = Semaphore::const_new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::desktop) enum WriteIssue {
@@ -88,7 +92,7 @@ fn approved_sql(plan: &CreatePlan, object: &Object) -> sqlx::AssertSqlSafe<Strin
     sqlx::AssertSqlSafe(plan.sql_in_namespace(&object.namespace))
 }
 
-fn connection_issue(issue: Issue) -> WriteIssue {
+pub(super) fn connection_issue(issue: Issue) -> WriteIssue {
     match issue {
         Issue::Authentication | Issue::Permission => WriteIssue::Denied,
         _ => WriteIssue::Unavailable,
@@ -184,7 +188,7 @@ async fn verify_sqlite_path(path: &Path, identity: FileIdentity) -> Result<(), W
         .map_err(|_| WriteIssue::ChangedFile)
 }
 
-async fn verify_open_sqlite(
+pub(super) async fn verify_open_sqlite(
     connection: &mut SqliteConnection,
     path: &Path,
     identity: FileIdentity,
@@ -366,8 +370,11 @@ async fn sql_server(
             "DECLARE @before_count INT = @@TRANCOUNT, @before_state SMALLINT = XACT_STATE();
              SELECT DB_NAME(), CASE WHEN @P1 IS NULL THEN SCHEMA_NAME()
                     ELSE (SELECT name FROM sys.schemas WHERE schema_id = SCHEMA_ID(@P1)) END,
-                    @before_count, @before_state",
-            &[&plan.namespace()],
+                    @before_count, @before_state WHERE DB_ID() = DB_ID(@P2)",
+            &[
+                &plan.namespace(),
+                &database(draft).map_err(connection_issue)?,
+            ],
         )
         .await
         .map_err(|_| WriteIssue::Unavailable)?
@@ -391,9 +398,10 @@ async fn sql_server(
         .map_err(|_| WriteIssue::Unavailable)?;
     if transaction_count != Some(0)
         || transaction_state != Some(0)
-        || !database(draft)
-            .map_err(connection_issue)?
-            .eq_ignore_ascii_case(actual_database)
+        || database(draft).map_err(connection_issue)? != actual_database
+        || plan
+            .namespace()
+            .is_some_and(|expected| expected != namespace)
         || matches!(
             actual_database.to_ascii_lowercase().as_str(),
             "master" | "msdb" | "model" | "tempdb"
@@ -433,7 +441,10 @@ async fn sql_server(
     Ok(object)
 }
 
-async fn tds_batch(connection: &mut Client<Compat<TcpStream>>, sql: &str) -> Result<(), TdsError> {
+pub(super) async fn tds_batch(
+    connection: &mut Client<Compat<TcpStream>>,
+    sql: &str,
+) -> Result<(), TdsError> {
     let mut results = connection.simple_query(sql).await?;
     while results.try_next().await?.is_some() {}
     Ok(())
@@ -452,37 +463,38 @@ fn sqlite_rejection(error: &sqlx::Error) -> WriteIssue {
     WriteIssue::Unknown
 }
 
-fn postgres_rejection(error: &sqlx::Error) -> WriteIssue {
+pub(super) fn postgres_rejection(error: &sqlx::Error) -> WriteIssue {
     if let sqlx::Error::Database(error) = error {
         return match error.code().as_deref() {
             Some("42501" | "25006") => WriteIssue::Denied,
-            Some("3F000" | "42601" | "42701" | "42703" | "42704" | "42P01" | "42P07" | "55P03") => {
-                WriteIssue::Rejected
-            }
+            Some(
+                "42P04" | "42P06" | "3F000" | "42601" | "42701" | "42703" | "42704" | "42P01"
+                | "42P07" | "55P03",
+            ) => WriteIssue::Rejected,
             _ => WriteIssue::Unknown,
         };
     }
     WriteIssue::Unknown
 }
 
-fn mysql_rejection(error: &sqlx::Error) -> WriteIssue {
+pub(super) fn mysql_rejection(error: &sqlx::Error) -> WriteIssue {
     if let sqlx::Error::Database(error) = error
         && let Some(error) = error.try_downcast_ref::<MySqlDatabaseError>()
     {
         return match error.number() {
             1044 | 1045 | 1142 | 1143 | 1227 | 1290 => WriteIssue::Denied,
-            1005 | 1050 | 1054 | 1060 | 1064 | 1146 | 1205 | 1213 => WriteIssue::Rejected,
+            1007 | 1005 | 1050 | 1054 | 1060 | 1064 | 1146 | 1205 | 1213 => WriteIssue::Rejected,
             _ => WriteIssue::Unknown,
         };
     }
     WriteIssue::Unknown
 }
 
-fn tds_rejection(error: &TdsError) -> WriteIssue {
+pub(super) fn tds_rejection(error: &TdsError) -> WriteIssue {
     if let TdsError::Server(error) = error {
         return match error.code() {
             229 | 262 | 916 | 15151 | 2760 | 3906 => WriteIssue::Denied,
-            102 | 156 | 207 | 208 | 1205 | 1222 | 2714 => WriteIssue::Rejected,
+            1801 | 102 | 156 | 207 | 208 | 1205 | 1222 | 2714 => WriteIssue::Rejected,
             _ => WriteIssue::Unknown,
         };
     }
@@ -518,6 +530,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn live_sqlite_create_requires_approval_and_reports_real_catalog_identity() {
+        let _serial = SQLITE_WRITE_TEST.lock().unwrap();
         use crate::desktop::profile::Environment;
         let path = std::env::temp_dir().join(format!(
             "datastudio-approved-create-{}-{}.sqlite",

@@ -1,6 +1,6 @@
 use super::{Engine, QueryKey, Workbench, policy::MAX_QUERY_BYTES};
 use crate::desktop::{
-    chrome::{command, hover_hint, icon_button},
+    chrome::{hover_hint, icon_button},
     dialog::{ReviewButton, review_plan},
     profile::Field,
     toast::{ToastMessage, ToastWindowExt},
@@ -285,7 +285,7 @@ impl HistoryPicker {
                 "Permanently remove all {count} query history {noun} for {name} across all engines?"
             ),
             None,
-            ReviewButton::Danger("Clear History"),
+            ReviewButton::Danger("Clear"),
             window,
             cx,
         );
@@ -360,6 +360,14 @@ impl HistoryPicker {
         let entry = &self.entries[self.visible[row]];
         let id = entry.id;
         let time = age(entry.completed, current);
+        let text = entry.text.split('\n').next().unwrap_or_default();
+        let preview = if let Some(owner) = self.workbench.upgrade()
+            && crate::desktop::demo::relational(self.engine)
+        {
+            owner.read(cx).preferences.sql_preview(text.to_owned(), cx)
+        } else {
+            crate::desktop::dialog::Preview::text(text.to_owned())
+        };
         div()
             .flex()
             .items_center()
@@ -375,13 +383,7 @@ impl HistoryPicker {
                     .flex_1()
                     .h(px(44.))
                     .rounded_md()
-                    .child(
-                        Label::new(entry.text.clone())
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(cx.theme().mono_font_family.clone()),
-                    )
+                    .child(preview.render(div().flex_1().min_w_0().truncate(), cx))
                     .child(
                         Label::new(time)
                             .text_xs()
@@ -459,7 +461,10 @@ impl Render for HistoryPicker {
                         ),
                     )
                     .child(
-                        command("clear-query-history", IconName::Trash, "Clear History")
+                        crate::desktop::dialog::action_button("clear-query-history")
+                            .icon(IconName::Trash)
+                            .label("Clear")
+                            .accessibility_label("Clear History")
                             .when(self.total > 0, |button| {
                                 button.text_color(cx.theme().danger)
                             })
@@ -483,7 +488,7 @@ impl Render for HistoryPicker {
                             "No matching queries."
                         })
                         .text_color(cx.theme().muted_foreground)
-                        .py_3(),
+                        .py(px(6.)),
                     )
                 },
                 |view| {
@@ -538,10 +543,10 @@ impl Workbench {
                 }
                 let picker = cx.new(|cx| HistoryPicker::new(&owner, index, engine, window, cx));
                 let focus = picker.read(cx).input.read(cx).focus_handle(cx);
-                window.open_dialog(cx, move |dialog, window, _| {
+                crate::desktop::dialog::open(window, cx, move |dialog, _, _| {
                     dialog
                         .title(title.clone())
-                        .width((window.viewport_size().width - px(32.)).min(px(590.)))
+                        .width(px(500.))
                         .margin_top(px(48.))
                         .entrance(DialogEntrance::None)
                         .on_ok(|_, _, _| false)

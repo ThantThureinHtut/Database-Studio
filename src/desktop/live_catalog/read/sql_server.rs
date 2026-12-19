@@ -5,7 +5,7 @@ use super::{
 use crate::desktop::{
     live_catalog::{
         Credentials, Kind, Object, database, relational,
-        server_select::{Literal, SelectPlan},
+        server_select::{Literal, SelectPlan, preview},
     },
     profile::ProfileDraft,
 };
@@ -143,6 +143,76 @@ pub(super) async fn query(
     session.preview(&relation, &columns, &plan).await
 }
 
+// Each join source needs its own schema-stability guard and parameter triple.
+pub(super) async fn inspect_query(
+    draft: &ProfileDraft,
+    auth: &Credentials,
+    plan: preview::Plan,
+) -> Result<ReadResults, ReadIssue> {
+    let mut session = Session::open(draft, auth).await?;
+    let mut relations = vec![];
+    let mut tables = vec![];
+    let mut guards = vec![];
+    for (i, src) in plan.sources.iter().enumerate() {
+        let relation = session.relation(src.schema.as_deref(), &src.name).await?;
+        if !relation.can_preview {
+            return Err(ReadIssue::UnsupportedObject);
+        }
+        let mut columns = vec![];
+        for c in session.structure(relation.id).await? {
+            let name = c.structure.name;
+            let raw = format!("s{i}.{}", quote_identifier(&name)?);
+            let kind = c.scalar.unwrap_or(Scalar::Text);
+            columns.push(preview::Column {
+                name,
+                display: kind.format(&raw),
+                truncation: kind.truncation(&raw),
+                raw,
+                label: kind.label(),
+                hidden: false,
+                usable: c.scalar.is_some(),
+                comparable: true,
+                integer: kind.allows_comparison(&Literal::Integer(0)),
+                text: matches!(kind, Scalar::Text | Scalar::Unicode),
+            });
+        }
+        tables.push(preview::Table {
+            sql: relation.qualified.clone(),
+            columns,
+        });
+        relations.push(relation);
+        guards.push(
+            CURRENT_TABLE
+                .replace("@P3", &format!("@P{}", i * 3 + 3))
+                .replace("@P2,", &format!("@P{},", i * 3 + 2))
+                .replace("@P1 ", &format!("@P{} ", i * 3 + 1)),
+        );
+    }
+    let condition = guards.join(" AND ");
+    let q = plan.build(draft.engine, &tables, session.ignore_ascii_case, &condition)?;
+    // Literal-only queries have no table identity to verify.
+    let guard = if guards.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "IF NOT ({condition}) THROW {CHANGED_OBJECT}, 'The object changed during preview.', 1;"
+        )
+    };
+    let mut query = Query::new(format!("{guard}\n{};\n{guard}", q.sql));
+    for relation in &relations {
+        query.bind(relation.id);
+        query.bind(relation.qualified.as_str());
+        query.bind(relation.revision.as_str());
+    }
+    for param in q.params {
+        match param {
+            Literal::Integer(value) => query.bind(*value),
+            Literal::Text(value) => query.bind(value.as_str()),
+        }
+    }
+    session.execute(query, q.header).await
+}
+
 pub(super) async fn table(
     draft: &ProfileDraft,
     auth: &Credentials,
@@ -166,6 +236,7 @@ pub(super) async fn table(
     };
     let data = session.preview(&relation, &columns, &plan).await;
     Ok(TableRead {
+        ddl: None,
         data,
         columns: columns.into_iter().map(|column| column.structure).collect(),
     })
@@ -397,6 +468,14 @@ impl Session {
                 Literal::Text(value) => query.bind(value.as_str()),
             }
         }
+        self.execute(query, header).await
+    }
+
+    async fn execute(
+        &mut self,
+        query: Query<'_>,
+        header: Vec<ReadColumn>,
+    ) -> Result<ReadResults, ReadIssue> {
         match tokio::time::timeout(
             PREVIEW_TIMEOUT,
             collect(&mut self.connection, query, header),

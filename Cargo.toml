@@ -1,9 +1,15 @@
 [package]
 name = "datastudio"
-version = "0.1.1-preview.1"
+version = "0.2.0-preview.1"
 edition = "2024"
 license = "MIT"
 publish = false
+
+[features]
+# Only the disposable, loopback-only Explorer workspace uses this feature.
+explorer-sample = []
+# Opt in only for the native Mac frame and memory test.
+ui-bench = ["dep:libc"]
 
 [profile.release.package.datastudio]
 opt-level = "s"
@@ -12,20 +18,23 @@ opt-level = "s"
 anyhow = "=1.0.105"
 async-native-tls = "=0.6.0"
 futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
-gpui-kit = { version = "=0.12.0", features = ["tree-sitter-sql"] }
 libsqlite3-sys = { version = "=0.40.0", default-features = false }
 lsp-types = "=0.97.0"
 mongodb = { version = "=3.10.2", default-features = false, features = ["compat-3-0-0", "rustls-tls", "redact-errors"] }
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider"] }
 redis = { version = "=1.2.0", default-features = false, features = ["tokio-comp"] }
+regex = "=1.13.2"
+ring = "=0.17.14"
 rustls = { version = "=0.23.47", default-features = false, features = ["ring"] }
 semver = "=1.0.28"
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
-sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "tls-native-tls", "postgres", "mysql", "sqlite-bundled"] }
+sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "tls-native-tls", "postgres", "mysql", "sqlite-bundled", "sqlite-deserialize"] }
+tempfile = "=3.27.0"
 tiberius = { version = "=0.13.0", default-features = false, features = ["tds73", "rustls"] }
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "fs", "io-util", "net", "sync", "time"] }
 tokio-util = { version = "=0.7.20", features = ["compat"] }
+tree-sitter = "=0.26.13"
 zeroize = "=1.9.2"
 
 [target.'cfg(any(target_vendor = "apple", target_os = "linux"))'.dependencies]
@@ -34,7 +43,13 @@ rustix = { version = "=1.1.6", features = ["fs"] }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+gpui-kit = { version = "=0.12.0", features = ["tree-sitter-sql"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
+# Same Kit API with Metal shaders compiled by Xcode during the build.
+gpui_kit = { package = "datastudio-macos-kit", path = "vendor/gpui-kit", version = "=0.12.0" }
+libc = { version = "=0.2.191", optional = true }
 objc2 = "=0.6.5"
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSWorkspace", "NSPrintInfo", "NSPrintOperation", "NSResponder", "NSText", "NSTextView", "NSView"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSArray", "NSError", "NSFileManager", "NSGeometry", "NSString", "NSURL"] }

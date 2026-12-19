@@ -1,4 +1,4 @@
-use super::{Column, Owner, PAGE_ROWS, Results, ResultsView};
+use super::{Column, GridButton, PAGE_ROWS, Results, ResultsView};
 use crate::desktop::{
     chrome::command,
     storage::file::{publish_new, stage_file},
@@ -35,19 +35,15 @@ enum Scope {
 impl Scope {
     const ALL: [Self; 2] = [Self::CurrentPage, Self::AllResults];
 
-    fn pages(self, page_start: usize, total: usize) -> Range<usize> {
+    fn rows(self, start: usize, total: usize, size: usize) -> Range<usize> {
         match self {
-            Self::AllResults => 0..total.div_ceil(PAGE_ROWS),
-            Self::CurrentPage => {
-                let page = page_start / PAGE_ROWS;
-                page..page + 1
-            }
+            Self::AllResults => 0..total,
+            Self::CurrentPage => start..(start + size).min(total),
         }
     }
-
-    fn filename(self, page_start: usize) -> String {
+    fn filename(self, page_start: usize, size: usize) -> String {
         match self {
-            Self::CurrentPage => format!("query-results-page-{}.csv", page_start / PAGE_ROWS + 1),
+            Self::CurrentPage => format!("query-results-page-{}.csv", page_start / size + 1),
             Self::AllResults => "query-results.csv".into(),
         }
     }
@@ -114,24 +110,49 @@ impl ResultsView {
                     }
                 }));
         }
-        command("export-csv", IconName::FileDown, "Export CSV…")
-            .h(px(26.))
+        super::Glyph::FileDown
+            .button("export-csv", "Export CSV…", cx)
+            .unavailable(self.editing.is_some() || self.pending_sort.is_some())
             .on_click(cx.listener(|view, _, window, cx| view.show_csv_options(window, cx)))
     }
 
     fn show_csv_options(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.export.is_some()
             || window.has_active_dialog(cx)
-            || !matches!(self.owner, Owner::Query)
+            || self.editing.is_some()
+            || self.pending_sort.is_some()
         {
             return;
         }
         let owner = cx.weak_entity();
         let page_start = self.page.start;
+        let source = if let Some(table) = self.owner.table() {
+            Arc::new(Results::snapshot(
+                table.engine,
+                self.columns.clone(),
+                self.object_data
+                    .as_ref()
+                    .unwrap_or_else(|| self.full_page())
+                    .rows
+                    .iter()
+                    .map(|row| row.to_vec())
+                    .collect(),
+            ))
+        } else {
+            self.source.clone()
+        };
         let order = self.query_order.clone();
         let page_count = self.page.rows.len();
+        let searched = self
+            .search_indices()
+            .map(|indices| search_order(indices, page_start, order.as_deref()));
         let total = self.total();
-        let current = if page_count == 0 {
+        let current = if searched.is_some() {
+            format!(
+                "Current page ({page_count} visible {})",
+                row_noun(page_count)
+            )
+        } else if page_count == 0 {
             "Current page (0 rows)".to_owned()
         } else {
             format!(
@@ -140,7 +161,12 @@ impl ResultsView {
                 page_start + page_count
             )
         };
-        let all = format!("All results ({total} {})", row_noun(total));
+        let scope = if !self.has_filters() {
+            "All results"
+        } else {
+            "All matching rows"
+        };
+        let all = format!("{scope} ({total} {})", row_noun(total));
         let options = cx.new(|_| Options {
             scope: Scope::CurrentPage,
             protect_text: true,
@@ -148,18 +174,26 @@ impl ResultsView {
         let cancel = cx.focus_handle();
         let choose = cx.focus_handle();
         let initial_focus = cancel.clone();
-        window.open_dialog(cx, move |dialog, window, _| {
+        crate::desktop::dialog::open(window, cx, move |dialog, _, _| {
             let settings = options.clone();
             let action = {
                 let owner = owner.clone();
                 let order = order.clone();
+                let searched = searched.clone();
+                let source = source.clone();
                 move |window: &mut Window, cx: &mut App| {
                     let options = *settings.read(cx);
                     let owner = owner.clone();
-                    let order = order.clone();
+                    let (start, order) = match (&searched, options.scope) {
+                        (Some(visible), Scope::CurrentPage) => (0, Some(visible.clone())),
+                        _ => (page_start, order.clone()),
+                    };
+                    let source = source.clone();
                     window.close_dialog(cx);
                     window.defer(cx, move |window, cx| {
-                        let _ = owner.update(cx, |view, cx| view.export_csv(page_start, order, options, window, cx));
+                        let _ = owner.update(cx, |view, cx| {
+                            view.export_csv(source, start, order, options, window, cx)
+                        });
                     });
                 }
             };
@@ -168,9 +202,9 @@ impl ResultsView {
             let scope_options = options.clone();
             let protection = options.clone();
             dialog
-                .title("Export Query Results")
+                .title("Export CSV")
                 .centered()
-                .width((window.viewport_size().width - px(48.)).min(px(440.)))
+                .width(px(380.))
                 .entrance(DialogEntrance::None)
                 .content({
                     let options = options.clone();
@@ -211,10 +245,10 @@ impl ResultsView {
                     false
                 })
                 .footer(
-                    div().flex().justify_end().gap_2()
-                        .child(Button::new("cancel-csv-options").label("Cancel").track_focus(&cancel)
+                    crate::desktop::dialog::actions()
+                        .child(crate::desktop::dialog::action_button("cancel-csv-options").label("Cancel").track_focus(&cancel)
                             .on_click(|_, window, cx| window.close_dialog(cx)))
-                        .child(Button::new("choose-csv-path").label("Choose File…").primary().track_focus(&choose)
+                        .child(crate::desktop::dialog::action_button("choose-csv-path").label("Choose…").accessibility_label("Choose File…").primary().track_focus(&choose)
                             .on_click(move |_, window, cx| click(window, cx))),
                 )
         });
@@ -223,6 +257,7 @@ impl ResultsView {
 
     fn export_csv(
         &mut self,
+        source: Arc<Results>,
         page_start: usize,
         order: Option<Arc<[usize]>>,
         options: Options,
@@ -232,10 +267,14 @@ impl ResultsView {
         if self.export.is_some() {
             return;
         }
-        let source = self.source.clone();
-        let pages = options.scope.pages(page_start, source.len());
+        let row_range = options.scope.rows(
+            page_start,
+            order.as_ref().map_or(source.len(), |rows| rows.len()),
+            self.page_size,
+        );
         let directory = std::env::home_dir().unwrap_or_else(|| ".".into());
-        let name = options.scope.filename(page_start);
+        // A filtered page uses a zero-based list of visible rows, but keeps its page number.
+        let name = options.scope.filename(self.page.start, self.page_size);
         let picker = cx.prompt_for_new_path(&directory, Some(&name));
         let control = Arc::new(ExportControl::default());
         self.export = Some(ExportJob(control.clone()));
@@ -248,7 +287,7 @@ impl ResultsView {
                                 path,
                                 &source,
                                 order.as_deref(),
-                                pages,
+                                row_range,
                                 options.protect_text,
                                 &control,
                             )
@@ -285,6 +324,13 @@ impl ResultsView {
     }
 }
 
+fn search_order(indices: &[usize], start: usize, order: Option<&[usize]>) -> Arc<[usize]> {
+    indices
+        .iter()
+        .map(|i| order.map_or(start + i, |o| o[start + i]))
+        .collect()
+}
+
 fn row_noun(count: usize) -> &'static str {
     if count == 1 { "row" } else { "rows" }
 }
@@ -306,7 +352,7 @@ fn export_to_path(
     mut path: PathBuf,
     source: &Results,
     order: Option<&[usize]>,
-    pages: Range<usize>,
+    row_range: Range<usize>,
     protect: bool,
     control: &ExportControl,
 ) -> io::Result<usize> {
@@ -324,7 +370,7 @@ fn export_to_path(
         None,
         |file| {
             let mut out = BufWriter::new(file);
-            count = write_rows(&mut out, source, order, pages, protect, control)?;
+            count = write_rows(&mut out, source, order, row_range, protect, control)?;
             out.flush()
         },
         |staging| control.publish(staging, &path),
@@ -336,7 +382,7 @@ fn write_rows(
     out: &mut impl Write,
     source: &Results,
     order: Option<&[usize]>,
-    pages: Range<usize>,
+    row_range: Range<usize>,
     protect: bool,
     control: &ExportControl,
 ) -> io::Result<usize> {
@@ -349,9 +395,17 @@ fn write_rows(
         protect,
     )?;
     let mut count = 0;
-    for index in pages {
+    for index in row_range.start / PAGE_ROWS..row_range.end.div_ceil(PAGE_ROWS) {
         control.check_cancel()?;
-        for row in source.ordered_page(index, order).rows {
+        for (offset, row) in source
+            .ordered_page(index, order)
+            .rows
+            .into_iter()
+            .enumerate()
+        {
+            if !row_range.contains(&(index * PAGE_ROWS + offset)) {
+                continue;
+            }
             control.check_cancel()?;
             write_record(out, row.iter().map(|cell| cell.as_deref()), protect)?;
             count += 1;
@@ -452,13 +506,34 @@ mod tests {
         let result = plan(&profile, "SELECT email, id FROM customers_large LIMIT 515")
             .unwrap()
             .run();
+        let mut ten = Vec::new();
+        let page = result.page_with_size(25, None, 10);
+        assert_eq!(page.start, 250);
+        assert_eq!(page.rows.len(), 10);
+        assert_eq!(
+            write_rows(
+                &mut ten,
+                &result,
+                None,
+                Scope::CurrentPage.rows(page.start, result.len(), 10),
+                true,
+                &ExportControl::default()
+            )
+            .unwrap(),
+            10
+        );
+        let text = String::from_utf8(ten).unwrap();
+        assert!(
+            text.lines().nth(1).unwrap().ends_with(",251")
+                && text.lines().last().unwrap().ends_with(",260")
+        );
         let export = |scope: Scope, start| {
             let mut csv = Vec::new();
             let rows = write_rows(
                 &mut csv,
                 &result,
                 None,
-                scope.pages(start, result.len()),
+                scope.rows(start, result.len(), PAGE_ROWS),
                 true,
                 &ExportControl::default(),
             )
@@ -481,6 +556,15 @@ mod tests {
     }
 
     #[test]
+    fn page_search_exports_visible_rows_in_display_order() {
+        assert_eq!(&*super::search_order(&[0, 2], 10, None), &[10, 12]);
+        assert_eq!(
+            &*super::search_order(&[0, 2], 2, Some(&[2, 4, 3, 1, 0])),
+            &[3, 0]
+        );
+    }
+
+    #[test]
     fn csv_uses_the_displayed_sort_order_on_both_scopes() {
         let mut profile = ProfileDraft::default();
         profile.select_engine(Engine::Postgres);
@@ -494,7 +578,7 @@ mod tests {
                 &mut csv,
                 &result,
                 Some(&order),
-                scope.pages(PAGE_ROWS, result.len()),
+                scope.rows(PAGE_ROWS, result.len(), PAGE_ROWS),
                 true,
                 &ExportControl::default(),
             )
@@ -528,7 +612,7 @@ mod tests {
                 path.clone(),
                 &result,
                 None,
-                Scope::AllResults.pages(0, result.len()),
+                Scope::AllResults.rows(0, result.len(), PAGE_ROWS),
                 true,
                 control,
             )

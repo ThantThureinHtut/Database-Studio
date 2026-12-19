@@ -2,14 +2,17 @@ pub(super) mod completion;
 mod create_adapters;
 pub(super) mod create_plan;
 mod document;
+pub(super) mod location;
 mod mongo_browse;
+pub(super) mod mutation;
 #[cfg(test)]
 mod nosql_security_fixture;
 mod probe;
 pub(super) mod read;
 mod redis_browse;
 mod relational;
-mod server_select;
+pub(super) mod reviewed;
+pub(super) mod server_select;
 #[cfg(test)]
 mod sql_security_fixture;
 #[cfg(test)]
@@ -67,6 +70,8 @@ pub(super) enum Issue {
     Authentication,
     Permission,
     Network,
+    ConnectionRefused,
+    Dns,
     Tls,
     Unavailable,
     Timeout,
@@ -99,6 +104,8 @@ impl Issue {
             Self::Permission => {
                 "The account lacks permission to open the database or read its metadata."
             }
+            Self::ConnectionRefused => "The destination refused the TCP connection.",
+            Self::Dns => "The server name could not be resolved.",
             Self::Network => "Could not reach the server. Check the host, port, and network.",
             Self::Tls => "Could not verify the TLS connection. Check the hostname and trusted CA.",
             Self::Unavailable => {
@@ -111,10 +118,10 @@ impl Issue {
     }
 
     fn network(kind: ErrorKind) -> Self {
-        if kind == ErrorKind::TimedOut {
-            Self::Timeout
-        } else {
-            Self::Network
+        match kind {
+            ErrorKind::TimedOut => Self::Timeout,
+            ErrorKind::ConnectionRefused => Self::ConnectionRefused,
+            _ => Self::Network,
         }
     }
 }
@@ -126,6 +133,8 @@ pub(super) enum Kind {
     MaterializedView,
     Collection,
     Key,
+    Collation,
+    Module,
     Routine,
     Sequence,
     Index,
@@ -138,8 +147,9 @@ pub(super) enum Kind {
     DatabasePrincipal,
     Role,
     Tablespace,
-    Login,
     LinkedServer,
+    Login,
+    Sessions,
 }
 
 impl Kind {
@@ -150,6 +160,8 @@ impl Kind {
             Self::MaterializedView => ("Materialized View", "Materialized Views"),
             Self::Collection => ("Collection", "Collections"),
             Self::Key => ("Key", "Keys"),
+            Self::Collation => ("Collation", "Collations"),
+            Self::Module => ("Module", "Modules"),
             Self::Routine => ("Routine", "Routines"),
             Self::Sequence => ("Sequence", "Sequences"),
             Self::Index => ("Index", "Indexes"),
@@ -163,6 +175,7 @@ impl Kind {
             Self::Role => ("Role", "Roles"),
             Self::Tablespace => ("Tablespace", "Tablespaces"),
             Self::Login => ("Login", "Logins"),
+            Self::Sessions => ("Virtual View", "Virtual Views"),
             Self::LinkedServer => ("Linked Server", "Linked Servers"),
         }
     }
@@ -177,6 +190,14 @@ pub(super) struct Object {
 
 #[derive(Default)]
 pub(super) struct Catalog {
+    pub(super) databases: Vec<String>,
+    pub(super) schemas: Vec<String>,
+    // These SQL Server schemas are visible in Explorer only. Keep them
+    // outside the allow-list used by the editor and creation plans.
+    pub(super) display_only_schemas: Vec<String>,
+    pub(super) collations: Vec<String>,
+    pub(super) user_sessions: Option<i32>,
+    pub(super) attached: Vec<(String, Catalog)>,
     pub(super) database: Vec<Object>,
     pub(super) server: Vec<Object>,
     pub(super) has_server_groups: bool,
@@ -208,6 +229,20 @@ impl Catalog {
     }
 
     fn finalize(&mut self) {
+        self.schemas.extend(
+            self.database
+                .iter()
+                .filter(|o| !o.namespace.is_empty())
+                .map(|o| o.namespace.clone()),
+        );
+        self.display_only_schemas.sort();
+        self.display_only_schemas.dedup();
+        self.schemas
+            .retain(|s| self.display_only_schemas.binary_search(s).is_err());
+        self.schemas.sort();
+        self.schemas.dedup();
+        self.databases.sort();
+        self.databases.dedup();
         self.database.sort_unstable();
         self.database.dedup();
         self.server.sort_unstable();
@@ -215,13 +250,18 @@ impl Catalog {
     }
 }
 
+pub(super) fn unsafe_control(character: char) -> bool {
+    character.is_control()
+        || matches!(character, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 pub(super) fn display_identifier(value: String) -> String {
-    if !value.chars().any(|character| character.is_control()) {
+    if !value.chars().any(unsafe_control) {
         return value;
     }
     let mut display = String::with_capacity(value.len());
     for character in value.chars() {
-        if character.is_control() {
+        if unsafe_control(character) {
             display.extend(character.escape_default());
         } else {
             display.push(character);
@@ -240,13 +280,42 @@ impl Drop for Job {
 
 impl Job {
     pub(super) fn start(draft: ProfileDraft, credentials: Arc<Credentials>) -> Result<Self, Issue> {
+        Self::start_visible(draft, credentials, Vec::new())
+    }
+
+    pub(super) fn start_visible(
+        draft: ProfileDraft,
+        credentials: Arc<Credentials>,
+        others: Vec<String>,
+    ) -> Result<Self, Issue> {
+        if others.len() >= location::MAX_VISIBLE {
+            return Err(Issue::Busy);
+        }
         let runtime = runtime().ok_or(Issue::Unavailable)?;
         let permit = JOBS.try_acquire().map_err(|_| Issue::Busy)?;
         Ok(Self(runtime.spawn(async move {
             let _permit = permit;
-            tokio::time::timeout(MAX_TIME, discover(&draft, &credentials))
-                .await
-                .map_err(|_| Issue::Timeout)?
+            tokio::time::timeout(MAX_TIME, async {
+                let mut catalog = discover(&draft, &credentials).await?;
+                for name in others {
+                    if !catalog.databases.contains(&name)
+                        || name == draft.value(Field::Database)
+                        || catalog.attached.iter().any(|(db, _)| *db == name)
+                    {
+                        catalog.limited = true;
+                        continue;
+                    }
+                    let mut other = draft.clone();
+                    other.set(Field::Database, name.clone());
+                    match discover_scope(&other, &credentials, false).await {
+                        Ok(child) => catalog.attached.push((name, child)),
+                        Err(_) => catalog.limited = true,
+                    }
+                }
+                Ok(catalog)
+            })
+            .await
+            .map_err(|_| Issue::Timeout)?
         })))
     }
 
@@ -306,16 +375,31 @@ impl CreateJob {
 }
 
 async fn discover(draft: &ProfileDraft, credentials: &Credentials) -> Result<Catalog, Issue> {
+    discover_scope(draft, credentials, true).await
+}
+
+async fn discover_scope(
+    draft: &ProfileDraft,
+    credentials: &Credentials,
+    primary: bool,
+) -> Result<Catalog, Issue> {
     check_direct_target(draft)?;
 
     let mut catalog = match draft.engine {
         Engine::Sqlite => relational::sqlite(draft).await,
         Engine::Postgres => relational::postgres(draft, credentials).await,
         Engine::Mysql => relational::mysql(draft, credentials).await,
-        Engine::SqlServer => relational::sql_server(draft, credentials).await,
+        Engine::SqlServer => relational::sql_server(draft, credentials, primary).await,
         Engine::Mongo => document::mongo(draft, credentials).await,
         Engine::Redis => document::redis(draft, credentials).await,
     }?;
+    if location::network_sql(draft.engine) {
+        catalog.databases.retain(|n| location::safe_database(n));
+        catalog.databases.push(database(draft)?.to_owned());
+        catalog
+            .schemas
+            .retain(|n| !n.is_empty() && !n.chars().any(unsafe_control));
+    }
     catalog.finalize();
     Ok(catalog)
 }
@@ -368,6 +452,19 @@ async fn ca_path(draft: &ProfileDraft) -> Result<Option<&Path>, Issue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_only_names_stay_out_of_target_schemas_after_finalization() {
+        let mut catalog = Catalog {
+            display_only_schemas: vec!["sys".into()],
+            ..Catalog::default()
+        };
+        catalog.push(false, "sys".into(), Kind::Routine, "routine".into());
+        catalog.push(false, "dbo".into(), Kind::Table, "orders".into());
+        catalog.finalize();
+        assert_eq!(catalog.schemas, ["dbo"]);
+        assert_eq!(catalog.display_only_schemas, ["sys"]);
+    }
 
     #[test]
     fn catalog_bounds_saved_metadata_and_keeps_duplicate_names_in_different_schemas() {
@@ -542,7 +639,16 @@ mod tests {
                 },
             ]
         );
-        assert!(!catalog.has_server_groups);
+        assert!(catalog.has_server_groups && !catalog.server_limited);
+        assert!(catalog.server.iter().any(|item| item.kind == Kind::Module));
+        for (kind, name) in [(Kind::Collation, "BINARY"), (Kind::Routine, "count")] {
+            let matches = catalog
+                .server
+                .iter()
+                .filter(|item| item.namespace.is_empty() && item.kind == kind && item.name == name)
+                .count();
+            assert_eq!(matches, 1, "{kind:?} {name}");
+        }
         assert_eq!(std::fs::read(&file).unwrap(), before);
     }
 

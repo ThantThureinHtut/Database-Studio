@@ -40,6 +40,10 @@ Source: "{#PayloadDir}\LICENSE-LUCIDE"; DestDir: "{app}"
 Source: "{#PayloadDir}\LICENSE-SYNTAX"; DestDir: "{app}"
 Source: "{#PayloadDir}\LICENSE-JETBRAINS-MONO"; DestDir: "{app}"
 Source: "{#PayloadDir}\NOTICE-DATABASE-LOGOS.md"; DestDir: "{app}"
+#ifndef LegacyPreview
+Source: "{#PayloadDir}\NOTICE-THEMES"; DestDir: "{app}"
+Source: "{#PayloadDir}\themes\bearded\*"; DestDir: "{app}\themes\bearded"; Flags: ignoreversion
+#endif
 
 [Icons]
 Name: "{userprograms}\DataStudio"; Filename: "{app}\DataStudio.exe"; WorkingDir: "{app}"; IconFilename: "{app}\DataStudio.ico"

@@ -21,6 +21,10 @@ pub struct Branch {
 }
 
 impl Branch {
+    pub(super) fn total(&self) -> usize {
+        self.leaves.len()
+    }
+
     pub fn contains_name(&self, name: &str, matches: impl Fn(&str, &str) -> bool) -> bool {
         self.leaves.iter().any(|leaf| matches(leaf, name))
     }
@@ -248,6 +252,7 @@ mod tests {
                     .all(|branch| !branch.leaves.is_empty())
             );
             let group = &catalog.branches[0];
+            assert_eq!(group.total(), group.page("", 0).total);
             let mut scope = CatalogScope::default();
             assert!(scope.includes_default());
             assert_eq!(scope.group(0, group), GroupSelection::Partial);

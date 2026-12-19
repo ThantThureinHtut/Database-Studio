@@ -147,8 +147,8 @@ impl Workbench {
                 let receipt = review_plan(
                     "Move to Trash?",
                     detail,
-                    Some(paths),
-                    ReviewButton::Danger("Move to Trash"),
+                    Some(crate::desktop::dialog::Preview::text(paths)),
+                    ReviewButton::Danger("Trash"),
                     window,
                     cx,
                 );

@@ -1,6 +1,5 @@
 use super::{TableRef, Workbench, pane};
 use crate::desktop::{
-    chrome::CONTROL_HEIGHT,
     demo::{
         Action, relational,
         rows::{Issue, Outcome, Plan, Record, Rows, Scenario, VALUE_BYTES},
@@ -140,7 +139,7 @@ impl Workbench {
             target.object().to_owned(),
             "This removes only row drafts saved by the previous workflow.".into(),
             Some("Saved draft edits will be removed."),
-            "Remove drafts",
+            "Remove",
             window,
             cx,
         );
@@ -225,12 +224,12 @@ impl Workbench {
             .push((window.window_handle(), editor.downgrade()));
         let focus = editor.read(cx).entry_focus(cx);
         let title = action.label(table.engine);
-        window.open_dialog(cx, move |dialog, window, _| {
+        crate::desktop::dialog::open(window, cx, move |dialog, window, _| {
             dialog
                 .centered()
                 .entrance(DialogEntrance::None)
                 .overlay_closable(false)
-                .w((window.viewport_size().width - px(48.)).clamp(px(220.), px(600.)))
+                .width(px(500.))
                 .title(title.clone())
                 .child(
                     pane()
@@ -703,8 +702,8 @@ impl RowTool {
             .bg(theme.sidebar)
             .child(
                 self.target_header(cx)
-                    .px_4()
-                    .py_3()
+                    .px_3()
+                    .py_2()
                     .rounded_tl(theme.radius_lg - px(1.))
                     .rounded_tr(theme.radius_lg - px(1.))
                     .border_b_1()
@@ -714,8 +713,8 @@ impl RowTool {
             .child(
                 pane()
                     .id("row-editor-fields")
-                    .gap_3()
-                    .p_4()
+                    .gap_2()
+                    .p_3()
                     .when(deleting, |body| {
                         body.child(
                             Label::new(
@@ -747,8 +746,8 @@ impl RowTool {
                     .items_center()
                     .justify_end()
                     .gap_2()
-                    .px_4()
-                    .py_3()
+                    .px_3()
+                    .py_2()
                     .bg(theme.secondary)
                     .rounded_bl(theme.radius_lg - px(1.))
                     .rounded_br(theme.radius_lg - px(1.))
@@ -764,20 +763,20 @@ impl RowTool {
                             .child("Review pending changes in Data before applying.")
                     }))
                     .child(
-                        Button::new("cancel-record").label("Cancel").on_click(
-                            cx.listener(|view, _, window, cx| view.cancel_form(window, cx)),
-                        ),
+                        crate::desktop::dialog::action_button("cancel-record")
+                            .label("Cancel")
+                            .on_click(
+                                cx.listener(|view, _, window, cx| view.cancel_form(window, cx)),
+                            ),
                     )
                     .child(
-                        Button::new("stage-record")
-                            .h(px(CONTROL_HEIGHT))
+                        crate::desktop::dialog::action_button("stage-record")
                             .primary()
                             .track_focus(&draft.stage_focus)
                             .label(match self.action {
                                 Action::Add if self.direct() => "Add row",
-                                Action::Edit(_) if self.direct() => "Save changes",
-                                _ if deleting => "Stage deletion",
-                                _ => "Stage changes",
+                                Action::Edit(_) if self.direct() => "Save",
+                                _ => "Stage",
                             })
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.stage(window, cx);

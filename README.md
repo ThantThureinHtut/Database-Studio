@@ -12,32 +12,42 @@
 
 ## Download
 
-**0.1.0 Preview 1** · [Browse all releases](https://github.com/ThantThureinHtut/Database-Studio/releases)
+**0.2.0 Preview 1** · [What’s new](https://github.com/ThantThureinHtut/Database-Studio/releases/tag/v0.2.0-preview.1) · [Checksums](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.2.0-preview.1/SHA256SUMS) · [All releases](https://github.com/ThantThureinHtut/Database-Studio/releases)
 
 | Platform | Download | How to open |
 | --- | --- | --- |
-| macOS 15+, Apple Silicon (M-series) | [Download .dmg](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-preview.1-macos-arm64.dmg) | Open the disk image and drag DataStudio to Applications. |
-| macOS 15+, Intel | [Download .dmg](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-preview.1-macos-x86_64.dmg) | Check **About This Mac** for an Intel processor, then drag the app to Applications. |
-| Windows 11 x64 | [Windows Setup .exe](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-preview.1-windows-x64-setup.exe) | Install for your account and launch from the Start menu. |
-| Windows 11 x64 | [Portable .exe](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-preview.1-windows-x64.exe) | Run directly without installing. |
-| Ubuntu 24.04 x64 | [Download .deb](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-candidate-ubuntu-amd64-51433bc717cc.deb) | Open the package in App Center to install it. |
-| Other compatible Linux distros, x86-64 | [Download .AppImage](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/DataStudio-0.1.0-preview.1-linux-x86_64.AppImage) | Mark the file executable, then open it. |
+| macOS 15+, Apple Silicon | [Apple Silicon DMG](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.2.0-preview.1/DataStudio-0.2.0-preview.1-macos-arm64.dmg) | Open the image and drag DataStudio to Applications. |
+| macOS 15+, Intel | [Intel DMG](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.2.0-preview.1/DataStudio-0.2.0-preview.1-macos-x86_64.dmg) | Check **About This Mac** for the processor, then copy the app to Applications. |
+| Windows 11 x64 | [Windows Setup](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.2.0-preview.1/DataStudio-0.2.0-preview.1-windows-x64-setup.exe) | Install for your account and open DataStudio from the Start menu. |
+| Windows 11 x64 | [Portable ZIP](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.2.0-preview.1/DataStudio-0.2.0-preview.1-windows-x64-portable.zip) | Extract the entire folder, then run DataStudio.exe. |
+| Ubuntu 24.04 amd64 | [Ubuntu DEB](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.2.0-preview.1/DataStudio-0.2.0-preview.1-ubuntu-amd64.deb) | Open the package in App Center. |
+| Compatible Linux x86-64 | [AppImage](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.2.0-preview.1/DataStudio-0.2.0-preview.1-linux-x86_64.AppImage) | Mark the file executable and open it. |
 
-[Release notes and ZIP archives](https://github.com/ThantThureinHtut/Database-Studio/releases/tag/v0.1.0-preview.1) · [Windows Setup checksum](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/SHA256SUMS-Windows-Setup) · [DMG and portable EXE checksums](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/SHA256SUMS-native) · [AppImage checksum](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/SHA256SUMS-AppImage) · [DEB and ZIP checksums](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.1.0-preview.1/SHA256SUMS)
+Use sample data for this preview. Mac apps use local signatures without Apple notarization. The Windows and Linux packages have no publisher signature. Check the download against **SHA256SUMS**. Follow your system’s security warnings.
 
-These preview builds are intended for evaluation with sample data. The Mac builds are locally signed and lack Apple notarization. The Windows and Linux downloads lack a publisher signature.
+### Updates
+
+Upgrading from 0.1.0 Preview 1? Download the new package once using the table above. The original public preview predates automatic update checks.
+
+DataStudio now checks GitHub on startup and every six hours. Choose **Update DataStudio → Download Update** and select a folder. DataStudio checks the file and shows it in your file manager. Save your work and quit the app before installation. You can also choose **Remind Me Later**, skip one release or turn off checks in **Settings → Appearance & Behavior → Updates**. [Update guide](docs/native-ui.md#check-for-app-updates)
+
+### Highlights
+
+- Open a blank SQL editor with less waiting and memory use. Search for database objects, folders and files with fuzzy Quick Open.
+- Explore query history, SQL previews and the [built-in guide](docs/desktop-guide.md).
+- Adjust your grid, editor, toolbars and themes. The full packages include 64 Bearded themes. The extra [standalone Windows EXE](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.2.0-preview.1/DataStudio-0.2.0-preview.1-windows-x64.exe) keeps older update clients compatible and omits the optional theme pack.
 
 ### Install or uninstall on Windows
 
-Open **Windows Setup** and follow the wizard. It installs for your Windows account and adds **DataStudio** to the Start menu. To remove it, go to **Settings → Apps → Installed apps → DataStudio → Uninstall**. Your saved workspace stays in your user data folder. Choose **Portable .exe** if you want to run DataStudio without an installer.
+Open **Windows Setup** and follow the wizard. It installs for your Windows account and adds **DataStudio** to the Start menu. To remove it, go to **Settings → Apps → Installed apps → DataStudio → Uninstall**. Your saved workspace stays in your user data folder. Choose **Portable ZIP** if you want to run DataStudio without an installer.
 
 ### Run the Linux AppImage
 
 The AppImage uses your system’s desktop graphics libraries and Vulkan driver. It requires glibc 2.39 or later. Run these commands in the folder containing the download.
 
 ```bash
-chmod +x DataStudio-0.1.0-preview.1-linux-x86_64.AppImage
-./DataStudio-0.1.0-preview.1-linux-x86_64.AppImage
+chmod +x DataStudio-0.2.0-preview.1-linux-x86_64.AppImage
+./DataStudio-0.2.0-preview.1-linux-x86_64.AppImage
 ```
 
 If FUSE is unavailable, add `--appimage-extract-and-run` to the second command. [AppImage launch guide](https://docs.appimage.org/user-guide/run-appimages.html)
@@ -46,15 +56,15 @@ If FUSE is unavailable, add `--appimage-extract-and-run` to the second command. 
 
 - **Inspect several databases in one place.** Use the same Explorer to check a local SQLite table, browse MongoDB documents or look up a known Redis key. Production Redis connections let you inspect a permitted key without listing other key names.
 - **Try the workflow before sharing credentials.** The offline workspace includes tables, query files and sample records. You can run the example below without setting up a server or entering a database password.
-- **Keep the desktop install small.** On Apple Silicon, the DataStudio Preview 1 app bundle contained **55.7 MB** of files. On the same Mac, the installed DataGrip 2026.3.1 bundle contained **3.45 GB**, including its bundled runtime. DataGrip also offers SQL inspections and refactoring for teams that need a full database IDE. [Measurement method](docs/architecture.md#mac-app-bundle-size) · [DataGrip features](https://www.jetbrains.com/datagrip/features/)
+- **Work offline.** Open the built-in guide, search your workspace and use the bundled theme packs without a remote account. [Appearance and settings](docs/native-ui.md#workspace-toolbar-and-settings)
 
 **How fast is a SQLite binary preview?** On an Apple M1, the median time to read a page containing a 600,000-byte binary value fell from **771 µs to 530 µs** after DataStudio changed how it formats binary data. That is **31% less time** than the earlier DataStudio build on the same workload. Query speed against other database clients has yet to be benchmarked. [Fixture and benchmark command](docs/architecture.md#resource-budgets-and-measurement)
 
 ## Get started
 
-1. **Try the sample workspace.** Choose **Try sample data** on the welcome screen, then **Open demo workspace**. Expand a connection in Explorer, open a table, and switch between its data and structure. The sample workspace works offline.
-2. **Open your own test database.** Choose **Open a SQLite file** to inspect an existing file. For a server, choose **Connect to a database**, select the engine, and enter its host, port and login. Use **Test Connection**, then **Connect**. For a private certificate authority, select its public CA certificate.
-3. **Run your first read.** Open a table under **Database Objects** to see its columns. Open a query file, enter a supported query using that table’s name, highlight the statement, and click **Run**. Read the rows or error in **Database Output**.
+1. **Try the sample workspace.** Choose **Try sample data** on the welcome screen, then **Open demo**. Expand a connection in Explorer, open a table, and switch between its data and structure. The sample workspace works offline.
+2. **Open your own test database.** Choose **Open a SQLite file** to inspect an existing file. For a server, choose **Connect to a database**, select the engine, and enter its host, port and login. Use **Test**, then **Connect**. For a private certificate authority, select its public CA certificate.
+3. **Run your first read.** Expand the connection, open the database or schema, then open **tables** to choose a table. Open a query file, enter a supported query using that table’s name, highlight the statement, and click **Run**. Read the rows or error in **Database Output**.
 4. **Work with the results.** Use **Find in this page** to locate a value or export the loaded results to CSV. Spreadsheet formula protection is enabled by default.
 
 To reproduce the screenshots, open a PostgreSQL connection in **Demo** mode. In its query editor, highlight this statement and click **Run**. The sample table contains three customers.
@@ -65,9 +75,11 @@ FROM customers
 LIMIT 10;
 ```
 
+On macOS, open the [SQL Preview test workspace](tests/sql-preview/README.md) for live PostgreSQL, SQL Server and MySQL sample data, query files and safe write reviews.
+
 ### Connection settings
 
-Choose **Demo** and then **Open demo workspace** to explore the PostgreSQL sample locally.
+Choose **Demo** and then **Open demo** to explore the PostgreSQL sample locally.
 
 ![PostgreSQL connection settings for the Sample store demo workspace](docs/assets/screenshots/connection.png)
 
@@ -114,4 +126,4 @@ Bug reports, documentation corrections, accessibility improvements and code chan
 
 ## License
 
-DataStudio’s original code is available under the [MIT License](LICENSE) for personal and commercial use. Keep the copyright and license notice when redistributing it. Bundled fonts, icons, database marks and dependencies retain their own terms. [Database marks and attribution](assets/database-logos/NOTICE.md)
+DataStudio’s original code is available under the [MIT License](LICENSE) for personal and commercial use. Keep the copyright and license notice when redistributing it. Bundled fonts, icons, database marks and dependencies retain their own terms. The optional [Bearded palette data](assets/themes/bearded/NOTICE.txt) is distributed under [GPLv3](assets/themes/bearded/LICENSE). [Theme credits](assets/themes/NOTICE.txt) · [Database marks and attribution](assets/database-logos/NOTICE.md)

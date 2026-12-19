@@ -4,9 +4,11 @@ DataStudio ships by platform and architecture. A passing build qualifies that ar
 
 ## Publish a version tag
 
-Set the version in `Cargo.toml` and refresh `Cargo.lock`. Commit both files before tagging. Use `v` followed by that exact version, for example `v0.1.1-preview.1`. Version tags support prereleases and omit SemVer build metadata. Restrict creation and changes of release tags to trusted maintainers in GitHub repository rules. Pushing a tag starts the [release workflow](../.github/workflows/release.yml), which builds and tests the tag’s source. It publishes on GitHub after all required native, dependency and database security checks pass.
+Set the version in `Cargo.toml` and refresh `Cargo.lock`. Add release highlights in `docs/releases/<version>.md`, update the README download links for the new version and run `python3 tests/release-assets.py`. Commit the release files before tagging. Use `v` followed by that exact version, for example `v0.2.0-preview.1`. Version tags support prereleases and omit SemVer build metadata. Restrict creation and changes of release tags to trusted maintainers in GitHub repository rules. Pushing a tag starts the [release workflow](../.github/workflows/release.yml), which builds and tests the tag’s source. It publishes on GitHub after all required native, dependency and database security checks pass.
 
-The release includes two macOS DMGs, Windows Setup and Portable EXEs, the Ubuntu DEB, the Linux x86-64 AppImage and one `SHA256SUMS` file. Mac packages currently use local signatures. Windows and Linux files lack a publisher signature. Keep this signing status visible in the release notes.
+The release includes two macOS DMGs, a Windows installer, a Windows portable ZIP, a standalone Windows EXE for legacy update clients, the Ubuntu DEB, the Linux x86-64 AppImage and one `SHA256SUMS` file. Mac packages currently use local signatures. Windows and Linux files lack a publisher signature. Keep this signing status visible in the release notes.
+
+The publisher verifies the tag commit, creates a draft and keeps its numeric GitHub release ID. It checks every asset against the local digest before publishing. A failed run can resume a matching draft by ID. Never repoint a released tag or replace a mismatched file. Re-run failed jobs for a transient upload error. For a source change, select a new version and tag.
 
 Use **Run workflow** from GitHub Actions to test packaging and checks before pushing a tag. Manual runs store the packages as workflow artifacts. Preview builds can offer newer previews and stable releases. Stable builds check GitHub’s latest stable release. [App update behavior](native-ui.md#check-for-app-updates)
 
@@ -33,7 +35,11 @@ In GitHub Actions, open a successful **Native checks** run and download the arti
 
 To package a local Mac build, run `python3 packaging/desktop/candidate.py macos-arm64 target/macos/DataStudio.app target/qa-apple-silicon`. For the Intel cross-build use `macos-x86_64` and `target/macos/x86_64/DataStudio.app`. Use a new output directory. On Ubuntu and Windows use `ubuntu-amd64` or `windows-x64` with the release executable. A local manifest records whether the checkout has uncommitted files. [Candidate packager](../packaging/desktop/candidate.py)
 
-The public Preview 1 Mac disk images wrap the corresponding verified Mac apps with an Applications shortcut. The direct Windows `.exe` is the portable binary from the verified Windows ZIP. The ZIP includes its license and third-party notices. Ubuntu uses the verified `.deb` directly. The release provides separate SHA-256 lists for the DMG and EXE files and for the original DEB and ZIP packages. [Preview 1 downloads](https://github.com/ThantThureinHtut/Database-Studio/releases/tag/v0.1.0-preview.1)
+### Historical 0.1.0 packages
+
+The public 0.1.0 Preview 1 Mac disk images wrap the corresponding verified Mac apps with an Applications shortcut. The direct Windows `.exe` is the portable binary from the verified Windows ZIP. The ZIP includes its license and third-party notices. Ubuntu uses the verified `.deb` directly. The release provides separate SHA-256 lists for the DMG and EXE files and for the original DEB and ZIP packages. [Preview 1 downloads](https://github.com/ThantThureinHtut/Database-Studio/releases/tag/v0.1.0-preview.1)
+
+New desktop packages include the Bearded data pack, its license, and its source. Future Windows portable releases use `windows-x64-portable.zip`. Extract the full folder before running DataStudio so the executable can find its theme files. The Windows installer installs the same files together. [Bearded theme sources](../assets/themes/bearded/NOTICE.txt)
 
 The Windows x64 Setup uses the binary and notices from the verified Preview 1 ZIP. It installs into the current user’s Programs folder and adds a Start menu shortcut and an Installed Apps entry. The [Windows Setup workflow](../.github/workflows/windows-setup.yml) builds with the hosted runner’s Inno Setup compiler and checks installation, native startup, uninstall, and preservation of the separate workspace file. The release publishes `SHA256SUMS-Windows-Setup` for the setup executable.
 

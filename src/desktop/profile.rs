@@ -335,11 +335,15 @@ pub struct ProfileDraft {
     pub live: bool,
     /// Explicit, process-only permission for reviewing a single CREATE.
     pub live_create: bool,
+    pub reviewed_edits: bool,
+    pub reviewed_sql: bool,
     pub url_mode: bool,
     pub session: SessionOptions,
     pub ssh: bool,
     sample_ca: Option<String>,
     pub catalog_scope: CatalogScope,
+    /// Present only on the per-operation clone used by a pinned SQL tab.
+    pub query_schema: Option<String>,
     values: [String; Field::ALL.len()],
 }
 
@@ -349,11 +353,14 @@ impl Default for ProfileDraft {
             engine: Engine::Postgres,
             live: false,
             live_create: false,
+            reviewed_edits: false,
+            reviewed_sql: false,
             url_mode: false,
             session: SessionOptions::default(),
             ssh: false,
             sample_ca: None,
             catalog_scope: CatalogScope::default(),
+            query_schema: None,
             values: [
                 "Development",
                 "localhost",
@@ -397,6 +404,16 @@ impl ProfileDraft {
             && self.supports_live_creation()
     }
 
+    pub fn allows_sql_changes(&self) -> bool {
+        self.live
+            && self.reviewed_sql
+            && self.session.environment == Environment::Local
+            && !self.session.local_read_only
+            && !self.ssh
+            && !self.url_mode
+            && self.supports_live_creation()
+    }
+
     pub fn supports_live_creation(&self) -> bool {
         match self.engine {
             Engine::Sqlite => cfg!(unix),
@@ -407,14 +424,21 @@ impl ProfileDraft {
 
     pub fn is_read_only(&self) -> bool {
         if self.live {
-            return !self.allows_live_creation();
+            return !self.allows_live_creation() && !self.allows_sql_changes();
         }
         self.session.environment == Environment::Production || self.session.local_read_only
     }
 
     pub fn environment_label(&self) -> &'static str {
         if self.live {
-            return if self.allows_live_creation() {
+            return if self.allows_sql_changes() {
+                "Live · reviewed SQL changes"
+            } else if self.allows_live_creation()
+                && self.reviewed_edits
+                && self.engine == Engine::Sqlite
+            {
+                "Live · reviewed changes"
+            } else if self.allows_live_creation() {
                 "Live · reviewed CREATE"
             } else if self.session.environment == Environment::Production {
                 "Live · Production · read only"
@@ -507,6 +531,8 @@ impl ProfileDraft {
         self.engine == saved.engine
             && self.live == saved.live
             && self.live_create == saved.live_create
+            && self.reviewed_edits == saved.reviewed_edits
+            && self.reviewed_sql == saved.reviewed_sql
             && (!self.live || self.session.environment == saved.session.environment)
             && self.url_mode == saved.url_mode
             && self.ssh == saved.ssh
@@ -523,6 +549,8 @@ impl ProfileDraft {
         }
         self.engine = engine;
         self.live_create = false;
+        self.reviewed_edits = false;
+        self.reviewed_sql = false;
         for field in driver_limits::FIELDS {
             if !driver_limits::specs(engine)
                 .iter()

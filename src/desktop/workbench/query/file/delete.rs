@@ -132,7 +132,7 @@ impl Workbench {
             (
                 "Move query file to Trash?",
                 "You can restore this file from Trash.",
-                "Move to Trash",
+                "Trash",
             )
         } else {
             (

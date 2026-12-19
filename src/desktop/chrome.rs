@@ -1,4 +1,5 @@
 mod explorer_icon;
+pub(super) mod grid;
 
 pub(super) use explorer_icon::ExplorerIcon;
 
@@ -21,10 +22,17 @@ use std::time::Duration;
 pub const CONTROL_HEIGHT: f32 = 30.;
 pub const UI_TEXT: f32 = 13.;
 const MENU_ICON_SIZE: Pixels = px(14.);
-const HOVER_HINT_DELAY: Duration = Duration::from_millis(850);
+pub(super) const HOVER_HINT_DELAY: Duration = Duration::from_millis(850);
 pub(super) const QUERY_RUN_ICON: &str = "query-toolbar/run.svg";
 pub(super) const QUERY_STOP_ICON: &str = "query-toolbar/stop.svg";
-const QUERY_ICONS: &[(&str, &[u8])] = &[
+pub(super) const ASK_ICON: &str = "assistant/hand.svg";
+pub(super) const AUTO_ICON: &str = "assistant/terminal.svg";
+const TOOLBAR_ICONS: &[(&str, &[u8])] = &[
+    (ASK_ICON, include_bytes!("../../assets/assistant/hand.svg")),
+    (
+        AUTO_ICON,
+        include_bytes!("../../assets/assistant/terminal.svg"),
+    ),
     (
         QUERY_RUN_ICON,
         include_bytes!("../../assets/query-toolbar/run.svg"),
@@ -38,6 +46,30 @@ const QUERY_ICONS: &[(&str, &[u8])] = &[
 icon_assets!(
     WorkbenchIcons,
     [
+        ArrowDown,
+        CircleArrowDown,
+        ArrowRight,
+        ArrowUp,
+        ArrowUpFromLine,
+        ChartLine,
+        Sparkles,
+        BookOpen,
+        ArrowLeft,
+        Maximize,
+        Minimize,
+        Paperclip,
+        Slash,
+        Keyboard,
+        Cable,
+        ClipboardCopy,
+        ListFilter,
+        Minus,
+        PaintBucket,
+        RefreshCw,
+        ScanEye,
+        Table2,
+        TableProperties,
+        X,
         ArrowLeftRight,
         ArrowUpDown,
         ClipboardPaste,
@@ -47,6 +79,7 @@ icon_assets!(
         Database,
         FileCode,
         FileDown,
+        Funnel,
         Grip,
         KeyRound,
         Layers,
@@ -79,11 +112,16 @@ icon_assets!(
 
 pub struct DesktopAssets;
 
+const SQL_SERVER_GLYPH: &str = "database-logos/sql-server.svg";
 const SQLITE_LOGO: &str = "database-logos/sqlite.svg";
 const MONGODB_DARK_LOGO: &str = "database-logos/mongodb-dark.svg";
 const MONGODB_LIGHT_LOGO: &str = "database-logos/mongodb-light.svg";
 const REDIS_LOGO: &str = "database-logos/redis.png";
 const ENGINE_LOGOS: &[(&str, &[u8])] = &[
+    (
+        SQL_SERVER_GLYPH,
+        include_bytes!("../../assets/database-logos/sql-server.svg"),
+    ),
     (
         SQLITE_LOGO,
         include_bytes!("../../assets/database-logos/sqlite.svg"),
@@ -129,8 +167,9 @@ impl AssetSource for DesktopAssets {
 fn artwork() -> impl Iterator<Item = (&'static str, &'static [u8])> {
     ENGINE_LOGOS
         .iter()
-        .chain(QUERY_ICONS)
+        .chain(TOOLBAR_ICONS)
         .copied()
+        .chain(grid::ART.iter().copied())
         .chain(ExplorerIcon::assets())
 }
 
@@ -154,6 +193,40 @@ pub fn icon_button(
         .shadow(Vec::new())
         .icon(icon.into())
         .accessibility_label(description)
+}
+
+/// A single GPUI node for enabled controls whose caller already paints the
+/// content and state. Keep menu, disabled and loading actions on Button.
+pub(super) fn flat_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    keyboard_ring: bool,
+    theme: &component::Theme,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .tab_index(0)
+        .cursor_default()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .line_height(relative(1.25))
+        .whitespace_nowrap()
+        .rounded(theme.radius)
+        .text_color(theme.foreground)
+        .when(keyboard_ring, |button| {
+            button.focus(|style| style.border_1().border_color(theme.ring))
+        })
+        .on_any_mouse_down(|event, window, cx| {
+            // Keep focus in the editor until the action chooses a new target.
+            window.prevent_default();
+            if event.button == MouseButton::Left {
+                component::GlobalState::suppress_text_selection(cx);
+            }
+        })
 }
 
 /// Opt in where a label or shortcut needs more context than the control shows.
@@ -249,7 +322,7 @@ fn engine_mark(engine: Engine, dark: bool) -> EngineMark {
     match engine {
         Engine::Postgres => EngineMark::Glyph(IconName::Database, Accent::Blue.ink(dark)),
         Engine::Mysql => EngineMark::Glyph(IconName::Table, Accent::Amber.ink(dark)),
-        Engine::SqlServer => EngineMark::Glyph(IconName::Server, Accent::Purple.ink(dark)),
+        Engine::SqlServer => EngineMark::Artwork(SQL_SERVER_GLYPH),
         Engine::Sqlite => EngineMark::Artwork(SQLITE_LOGO),
         Engine::Mongo => EngineMark::Artwork(if dark {
             MONGODB_DARK_LOGO
@@ -318,6 +391,25 @@ mod tests {
     use super::{AssetSource, DesktopAssets, Engine, EngineMark, SearchableListItem, engine_mark};
 
     #[test]
+    fn flat_controls_keep_button_identity_and_accessible_state() {
+        use gpui_kit::{Element, Role, StatefulInteractiveElement, accesskit, component::Theme};
+        let theme = Theme::default();
+        for keyboard in [false, true] {
+            let button = super::flat_button("sample-toggle", "Tables", keyboard, &theme)
+                .aria_toggled(accesskit::Toggled::True)
+                .aria_expanded(false);
+            assert_eq!(Element::id(&button), Some("sample-toggle".into()));
+            assert_eq!(button.a11y_role(), Some(Role::Button));
+            let mut node = accesskit::Node::new(Role::Button);
+            button.write_a11y_info(&mut node);
+            assert_eq!(node.label(), Some("Tables"));
+            assert_eq!(node.toggled(), Some(accesskit::Toggled::True));
+            assert_eq!(node.is_expanded(), Some(false));
+            assert!(std::mem::size_of_val(&button) < size_of::<super::Button>());
+        }
+    }
+
+    #[test]
     fn toolbar_and_object_glyphs_render_from_the_desktop_bundle() {
         use super::{Action, IconName, action_icon, object_icon};
         use gpui_kit::{DevicePixels, SvgRenderer, SvgSize, size};
@@ -326,6 +418,28 @@ mod tests {
         let renderer = SvgRenderer::new(Arc::new(DesktopAssets));
         let dimensions = size(DevicePixels(24), DevicePixels(24));
         let commands = [
+            IconName::ArrowDown,
+            IconName::CircleArrowDown,
+            IconName::FileCode,
+            IconName::Layers,
+            IconName::Folder,
+            IconName::FileText,
+            IconName::ArrowRight,
+            IconName::ArrowUp,
+            IconName::ArrowUpFromLine,
+            IconName::ChartLine,
+            IconName::ClipboardCopy,
+            IconName::ListFilter,
+            IconName::Minus,
+            IconName::PaintBucket,
+            IconName::RefreshCw,
+            IconName::ScanEye,
+            IconName::Table2,
+            IconName::TableProperties,
+            IconName::X,
+            IconName::Funnel,
+            IconName::Plus,
+            IconName::Check,
             IconName::ChevronDown,
             IconName::ChevronLeft,
             IconName::ChevronRight,
@@ -353,6 +467,15 @@ mod tests {
             IconName::ArrowLeftRight,
             IconName::ArrowUpDown,
             IconName::Settings,
+            IconName::Sparkles,
+            IconName::BookOpen,
+            IconName::ArrowLeft,
+            IconName::Maximize,
+            IconName::Minimize,
+            IconName::Paperclip,
+            IconName::Slash,
+            IconName::Keyboard,
+            IconName::Cable,
             IconName::Search,
             IconName::Close,
             IconName::FolderOpen,
@@ -420,6 +543,20 @@ mod tests {
                 let pixel = (y * scale * width + x * scale) * 4;
                 bytes[pixel + 3]
             };
+            for path in [super::ASK_ICON, super::AUTO_ICON] {
+                let image = render(path);
+                assert!(
+                    image
+                        .as_bytes(0)
+                        .unwrap()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|px| px[3] > 64)
+                        .count()
+                        > 30 * scale
+                );
+            }
             let run = render(QUERY_RUN_ICON);
             let run = run.as_bytes(0).unwrap();
             assert_eq!(alpha(run, 0, 0), 0);
@@ -440,7 +577,7 @@ mod tests {
     #[test]
     fn engine_choices_have_distinct_embedded_icons_and_text_names() {
         let logos = DesktopAssets.list("database-logos/").unwrap();
-        assert_eq!(logos.len(), 4);
+        assert_eq!(logos.len(), 5);
         for dark in [false, true] {
             let mut paths = std::collections::HashSet::new();
             for engine in Engine::ALL {
@@ -461,11 +598,15 @@ mod tests {
         use gpui_kit::{DevicePixels, SvgRenderer, SvgSize, size};
         use std::sync::Arc;
 
-        let paths = DesktopAssets.list("explorer/").unwrap();
+        let mut paths = DesktopAssets.list("explorer/").unwrap();
+        paths.extend(DesktopAssets.list("grid/").unwrap());
         let renderer = SvgRenderer::new(Arc::new(DesktopAssets));
         let display_size = f32::from(ExplorerIcon::SIZE) as i32;
-        assert_eq!(paths.len(), ExplorerIcon::assets().count());
-        for (path, _) in ExplorerIcon::assets() {
+        assert_eq!(
+            paths.len(),
+            ExplorerIcon::assets().count() + super::grid::ART.len()
+        );
+        for (path, _) in ExplorerIcon::assets().chain(super::grid::ART.iter().copied()) {
             assert_eq!(
                 paths.iter().filter(|asset| asset.as_ref() == path).count(),
                 1

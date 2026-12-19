@@ -5,7 +5,7 @@ use gpui_kit::{
     assets::IconName,
     component::{
         ActiveTheme, WindowExt,
-        button::{Button, ButtonVariants},
+        button::ButtonVariants,
         checkbox::Checkbox,
         kbd::Kbd,
         label::Label,
@@ -764,16 +764,16 @@ impl Workbench {
         let workbench = cx.entity();
         // Let the popup restore tab focus before the dialog records where to return.
         window.defer(cx, move |window, cx| {
-            window.open_dialog(cx, move |dialog, _, _| {
+            crate::desktop::dialog::open(window, cx, move |dialog, _, _| {
                 let workbench = workbench.clone();
                 dialog
-                    .w(px(370.))
+                    .width(px(330.))
                     .centered()
                     .entrance(gpui_kit::component::dialog::DialogEntrance::None)
                     .title("Editor Tabs")
                     .content(move |content, _, cx| {
                         let mut settings = workbench.read(cx).tab_settings;
-                        content.child(super::pane().gap_3().children(
+                        content.child(super::pane().gap_2().children(
                             TabPreference::ALL.into_iter().enumerate().map(
                                 |(index, preference)| {
                                     let view = workbench.clone();
@@ -792,7 +792,7 @@ impl Workbench {
                         ))
                     })
                     .footer(
-                        Button::new("finish-tab-settings")
+                        crate::desktop::dialog::action_button("finish-tab-settings")
                             .label("Done")
                             .primary()
                             .on_click(|_, window, cx| window.close_dialog(cx)),
@@ -812,10 +812,10 @@ impl Workbench {
             .and_then(|key| profile.query_for(key))
             .is_some_and(|draft| draft.has_file_on_disk());
         window.defer(cx, move |window, cx| {
-            window.open_dialog(cx, move |dialog, _, _| {
+            crate::desktop::dialog::open(window, cx, move |dialog, _, _| {
                 let reference = reference.clone();
                 dialog
-                    .w(px(510.))
+                    .width(px(430.))
                     .centered()
                     .entrance(gpui_kit::component::dialog::DialogEntrance::None)
                     .title(if on_disk {
@@ -828,7 +828,7 @@ impl Workbench {
                         move |content, _, cx| {
                             content.child(
                                 super::pane()
-                                    .p_3()
+                                    .p(px(6.))
                                     .rounded(px(6.))
                                     .bg(cx.theme().muted)
                                     .child(Label::new(reference.clone())),
@@ -836,7 +836,7 @@ impl Workbench {
                         }
                     })
                     .footer(
-                        Button::new("copy-tab-path")
+                        crate::desktop::dialog::action_button("copy-tab-path")
                             .primary()
                             .label("Copy")
                             .on_click(move |_, window, cx| {

@@ -68,6 +68,13 @@ impl<'a> Name<'a> {
     }
 }
 
+pub(in crate::desktop::workbench::query) fn identifier(
+    engine: Engine,
+    token: &str,
+) -> Option<String> {
+    Name::parse(engine, token).map(|name| name.value.into_owned())
+}
+
 struct Binding<'a> {
     object: &'a Object,
     alias: Option<Name<'a>>,
@@ -110,6 +117,64 @@ pub(super) fn complete(
     }
     let before = &tokens[..tokens.partition_point(|token| token.range.end <= word_start)];
     let relations = live.map_or(&[][..], |(objects, _)| objects);
+    if let Some((objects, columns)) = live
+        && let [left @ .., join] = before
+        && join.text.eq_ignore_ascii_case("JOIN")
+        && !left
+            .iter()
+            .any(|t| keyword(t.text, &["WITH", "UNION", "CROSS", "NATURAL", "JOIN"]))
+        && let Some(bindings) = bindings(engine, left, objects)
+        && let [source] = bindings.as_slice()
+        && safe_relation(source.object)
+    {
+        let q = |s: &str| quoted_identifier(engine, s);
+        for (ns, child, field, parent, key) in &columns.joins {
+            if *ns != source.object.namespace {
+                continue;
+            }
+            if at.items.len() >= 4 {
+                break;
+            }
+            let (other, from, to) = if source.object.name == *child {
+                (parent, field, key)
+            } else if source.object.name == *parent {
+                (child, key, field)
+            } else {
+                continue;
+            };
+            if !at.matches(other)
+                || other.eq_ignore_ascii_case(source.qualifier())
+                || ![other, from, to].iter().all(|s| safe_identifier(s))
+            {
+                continue;
+            }
+            let Some(tables) = columns.names.get(ns) else {
+                continue;
+            };
+            if !tables.get(other).is_some_and(|cols| cols.contains(to))
+                || !tables
+                    .get(&source.object.name)
+                    .is_some_and(|cols| cols.contains(from))
+            {
+                continue;
+            }
+            let clause = format!(
+                "{}.{} ON {}.{} = {}.{}",
+                q(ns),
+                q(other),
+                q(source.qualifier()),
+                q(from),
+                q(other),
+                q(to)
+            );
+            at.add(
+                &format!("{other} · {from} = {to}"),
+                "Foreign key",
+                CompletionItemKind::SNIPPET,
+                &clause,
+            );
+        }
+    }
     if let Some(namespace) = relation_slot(engine, before) {
         complete_relation(engine, at, relations, namespace);
         return true;
@@ -366,6 +431,7 @@ fn complete_column(
     {
         let object = binding.object;
         let Some(names) = columns
+            .names
             .get(&object.namespace)
             .and_then(|tables| tables.get(&object.name))
         else {
@@ -434,6 +500,54 @@ mod tests {
     }
 
     #[test]
+    fn join_uses_a_verified_link_and_alias() {
+        let objects = [
+            object("main", "orders", Kind::Table),
+            object("main", "customers", Kind::Table),
+        ];
+        let mut columns = CompletionColumns::default();
+        columns.names.insert(
+            "main".into(),
+            [
+                ("orders".into(), vec!["buyer".into()]),
+                ("customers".into(), vec!["id".into()]),
+            ]
+            .into(),
+        );
+        columns.joins.push((
+            "main".into(),
+            "orders".into(),
+            "buyer".into(),
+            "customers".into(),
+            "id".into(),
+        ));
+        for engine in [
+            Engine::Sqlite,
+            Engine::Postgres,
+            Engine::Mysql,
+            Engine::SqlServer,
+        ] {
+            let (_, items) = proposals(
+                engine,
+                "SELECT * FROM orders o JOIN cu|",
+                &objects,
+                &columns,
+            );
+            assert!(replacement(&items[0]).contains(" ON "), "{engine:?}");
+        }
+        let (_, items) = proposals(
+            Engine::Sqlite,
+            "SELECT * FROM orders o JOIN cu|",
+            &objects,
+            &columns,
+        );
+        assert_eq!(
+            replacement(&items[0]),
+            r#""main"."customers" ON "o"."buyer" = "customers"."id""#
+        );
+    }
+
+    #[test]
     fn relation_completion_uses_live_schema_and_quotes_each_dialect() {
         for (engine, expected) in [
             (Engine::Sqlite, "\"main\".\"invoices\""),
@@ -442,7 +556,7 @@ mod tests {
             (Engine::SqlServer, "[main].[invoices]"),
         ] {
             let objects = [object("main", "invoices", Kind::View)];
-            let columns = CompletionColumns::new();
+            let columns = CompletionColumns::default();
             let (handled, matches) =
                 proposals(engine, "SELECT *\r\n FROM inv|", &objects, &columns);
             assert!(handled);
@@ -466,20 +580,23 @@ mod tests {
             object("public", "shipments", Kind::Table),
             object("public", "invoices", Kind::Table),
         ];
-        let columns = CompletionColumns::from([(
-            "public".into(),
-            [
-                (
-                    "shipments".into(),
-                    vec!["shipping date".into(), "tracking_code".into()],
-                ),
-                (
-                    "invoices".into(),
-                    vec!["shipping_cost".into(), "invoice_id".into()],
-                ),
-            ]
-            .into(),
-        )]);
+        let columns = CompletionColumns {
+            names: std::collections::BTreeMap::from([(
+                "public".into(),
+                [
+                    (
+                        "shipments".into(),
+                        vec!["shipping date".into(), "tracking_code".into()],
+                    ),
+                    (
+                        "invoices".into(),
+                        vec!["shipping_cost".into(), "invoice_id".into()],
+                    ),
+                ]
+                .into(),
+            )]),
+            ..Default::default()
+        };
         let (handled, matches) = proposals(
             Engine::Postgres,
             "SELECT s.shi| FROM public.shipments AS s JOIN public.invoices i ON s.tracking_code = i.invoice_id",
@@ -509,10 +626,13 @@ mod tests {
             object("second", "shipments", Kind::Table),
             object("first", "in\u{202e}voices", Kind::Table),
         ];
-        let columns = CompletionColumns::from([(
-            "first".into(),
-            [("shipments".into(), vec!["tracking".into()])].into(),
-        )]);
+        let columns = CompletionColumns {
+            names: std::collections::BTreeMap::from([(
+                "first".into(),
+                [("shipments".into(), vec!["tracking".into()])].into(),
+            )]),
+            ..Default::default()
+        };
         for sql in [
             "SELECT tr| FROM shipments",
             "SELECT tr|; SELECT * FROM first.shipments",

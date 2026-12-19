@@ -1,7 +1,10 @@
 use super::{
-    DemoTable, MAX_DEMO_PROFILES, WorkspaceProfile, query,
+    DemoTable, MAX_DEMO_PROFILES, WorkspaceProfile,
+    explorer::table_folders::TableFolders,
+    query,
     query_files::{SavedTransferHistory, TransferHistory},
     tables::MAX_DEMO_TABLES,
+    workspace_controls::Preferences,
 };
 use crate::desktop::{
     catalog,
@@ -41,13 +44,21 @@ const SAVED_FIELDS: [Field; 11] = [
 
 pub(super) struct Snapshot {
     version: u32,
+    preferences: Preferences,
     profiles: Vec<SavedProfile>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct WorkspaceIndex {
     version: u32,
+    #[serde(default, deserialize_with = "read_preferences")]
+    preferences: Preferences,
     profiles: Vec<StoredProfile>,
+}
+
+fn read_preferences<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Preferences, D::Error> {
+    let value = serde_json::Value::deserialize(input)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -102,6 +113,8 @@ struct SavedDemo {
     default_name: Option<String>,
     default_rows: Option<SavedRows>,
     tables: Vec<(String, SavedRows)>,
+    #[serde(default, skip_serializing_if = "TableFolders::is_empty")]
+    folders: TableFolders,
 }
 
 pub(super) struct RestoredDemo {
@@ -109,6 +122,7 @@ pub(super) struct RestoredDemo {
     pub default_name: Option<String>,
     pub default_rows: Option<Rows>,
     pub tables: Vec<DemoTable>,
+    pub folders: TableFolders,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -350,10 +364,18 @@ impl SavedDemo {
             .iter()
             .filter_map(|table| Some((table.name.clone(), table.rows.saved()?)))
             .collect::<Vec<_>>();
-        (default_name.is_some() || default_rows.is_some() || !tables.is_empty()).then_some(Self {
+        let folders = profile.table_folders[i]
+            .clone()
+            .validated(engine, tables.len());
+        (default_name.is_some()
+            || default_rows.is_some()
+            || !tables.is_empty()
+            || !folders.is_empty())
+        .then_some(Self {
             default_name,
             default_rows,
             tables,
+            folders,
         })
     }
 
@@ -395,15 +417,17 @@ impl SavedDemo {
             engine,
             default_name: self.default_name,
             default_rows,
+            folders: self.folders.validated(engine, tables.len()),
             tables,
         })
     }
 }
 
 impl Snapshot {
-    pub fn capture(profiles: &[WorkspaceProfile]) -> Self {
+    pub fn capture(profiles: &[WorkspaceProfile], preferences: Preferences) -> Self {
         Self {
             version: VERSION,
+            preferences,
             profiles: profiles
                 .iter()
                 .filter_map(|profile| {
@@ -470,6 +494,7 @@ impl Snapshot {
 #[derive(Clone)]
 pub(super) struct Store {
     path: PathBuf,
+    preferences: Preferences,
     unavailable: usize,
     writer: Arc<Mutex<Writer>>,
 }
@@ -532,12 +557,14 @@ impl Store {
         let mut profiles = Vec::new();
         let mut folders = HashMap::new();
         let mut unavailable = Vec::new();
+        let mut preferences = Preferences::default();
         if let Some(bytes) = &expected {
             let index: WorkspaceIndex = serde_json::from_slice(bytes)?;
             if !(1..=VERSION).contains(&index.version) || index.profiles.len() > MAX_DEMO_PROFILES {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             let mut seen = HashSet::new();
+            preferences = index.preferences;
             let mut size = bytes.len() as u64;
             for entry in index.profiles {
                 match entry {
@@ -573,6 +600,7 @@ impl Store {
         Ok((
             Self {
                 path,
+                preferences,
                 unavailable: unavailable.len(),
                 writer: Arc::new(Mutex::new(Writer {
                     expected,
@@ -587,6 +615,10 @@ impl Store {
 
     pub fn unavailable_count(&self) -> usize {
         self.unavailable
+    }
+
+    pub fn preferences(&self) -> Preferences {
+        self.preferences
     }
 
     pub fn connection_parent(&self) -> Option<PathBuf> {
@@ -643,6 +675,7 @@ type FolderWrites = Vec<(ConnectionFolder, Vec<u8>)>;
 #[derive(Serialize)]
 struct WrittenWorkspaceIndex<'a> {
     version: u32,
+    preferences: Preferences,
     profiles: Vec<WrittenProfile<'a>>,
 }
 
@@ -690,6 +723,7 @@ impl Writer {
     fn prepare_snapshot(&self, snapshot: &Snapshot) -> io::Result<(Vec<u8>, FolderWrites)> {
         let mut index = WrittenWorkspaceIndex {
             version: INLINE_VERSION,
+            preferences: snapshot.preferences,
             profiles: Vec::new(),
         };
         let mut seen = HashSet::new();
@@ -774,6 +808,39 @@ mod tests {
     }
 
     #[test]
+    fn workspace_preferences_round_trip_and_older_files_use_defaults() {
+        let temp = TempWorkspace::new();
+        for (stored, expected) in [
+            (
+                serde_json::json!({"version": 2, "profiles": []}),
+                Preferences::default(),
+            ),
+            (
+                serde_json::json!({"version": 2, "profiles": [], "preferences": {"appearance": 9}}),
+                Preferences::default(),
+            ),
+        ] {
+            fs::write(temp.store_path(), stored.to_string()).unwrap();
+            let (store, profiles) = Store::open(temp.store_path()).unwrap();
+            assert!(profiles.is_empty());
+            assert_eq!(store.preferences(), expected);
+        }
+        let (store, _) = Store::open(temp.store_path()).unwrap();
+        let mut preferences = Preferences::default();
+        preferences.appearance = crate::desktop::theme::Appearance::TokyoNight;
+        preferences.sql_theme = Some(crate::desktop::theme::Appearance::CatppuccinLatte);
+        preferences.open_output_on_run = false;
+        preferences.output_dock = super::super::OutputDock::Right;
+        store.save(1, Snapshot::capture(&[], preferences)).unwrap();
+        let (restored, _) = Store::open(temp.store_path()).unwrap();
+        assert_eq!(restored.preferences(), preferences);
+        assert_eq!(
+            restored.preferences().sql_theme,
+            Some(crate::desktop::theme::Appearance::CatppuccinLatte)
+        );
+    }
+
+    #[test]
     fn malformed_transfer_history_does_not_hide_the_connection() {
         let draft = ProfileDraft::default();
         let saved = SavedProfile::capture(&draft, std::iter::empty()).unwrap();
@@ -808,6 +875,7 @@ mod tests {
             .save(
                 1,
                 Snapshot {
+                    preferences: Preferences::default(),
                     version: VERSION,
                     profiles,
                 },
@@ -831,6 +899,7 @@ mod tests {
         draft.set(Field::User, "private-sample-username".into());
         draft.session.environment = Environment::Production;
         let snapshot = Snapshot {
+            preferences: Preferences::default(),
             version: VERSION,
             profiles: [&file, &missing]
                 .into_iter()
@@ -864,6 +933,7 @@ mod tests {
             .save(
                 1,
                 Snapshot {
+                    preferences: Preferences::default(),
                     version: VERSION,
                     profiles: vec![profile],
                 },
@@ -908,6 +978,7 @@ mod tests {
             SavedDemo {
                 default_name: None,
                 default_rows: None,
+                folders: Default::default(),
                 tables,
             },
         ));
@@ -916,6 +987,7 @@ mod tests {
             .save(
                 1,
                 Snapshot {
+                    preferences: Preferences::default(),
                     version: VERSION,
                     profiles: vec![profile],
                 },
@@ -948,6 +1020,7 @@ mod tests {
             .save(
                 1,
                 Snapshot {
+                    preferences: Preferences::default(),
                     version: 1,
                     profiles: vec![saved],
                 },
@@ -963,6 +1036,7 @@ mod tests {
         let mut draft = ProfileDraft::default();
         draft.live = true;
         draft.live_create = true;
+        draft.reviewed_sql = true;
         assert!(draft.allows_live_creation());
         draft.set(Field::Database, "fixture database".into());
         draft.set(Field::User, "fixture-login-excluded".into());
@@ -981,6 +1055,7 @@ mod tests {
         assert_eq!(restored.draft.value(Field::Database), "fixture database");
         assert_eq!(restored.draft.value(Field::User), "");
         assert!(restored.draft.is_read_only());
+        assert!(!restored.draft.reviewed_sql);
         assert!(!restored.draft.allows_live_creation());
     }
 
@@ -1007,6 +1082,7 @@ mod tests {
             SavedDemo {
                 default_name: None,
                 default_rows: None,
+                folders: Default::default(),
                 tables: vec![("orders".into(), rows.saved().unwrap())],
             },
         ));
@@ -1059,6 +1135,7 @@ mod tests {
             .save(
                 1,
                 Snapshot {
+                    preferences: Preferences::default(),
                     version: VERSION,
                     profiles: vec![linked, mismatched, profile(Engine::Postgres, &original)],
                 },
@@ -1076,6 +1153,7 @@ mod tests {
         let (store, _) = Store::open(temp.store_path()).unwrap();
         let (other, _) = Store::open(temp.store_path()).unwrap();
         let snapshot = || Snapshot {
+            preferences: Preferences::default(),
             version: VERSION,
             profiles: Vec::new(),
         };
@@ -1085,6 +1163,7 @@ mod tests {
             .save(
                 2,
                 Snapshot {
+                    preferences: Preferences::default(),
                     profiles: vec![SavedProfile::capture(&draft, std::iter::empty()).unwrap()],
                     ..snapshot()
                 },
@@ -1124,6 +1203,7 @@ mod tests {
             .save(
                 1,
                 Snapshot {
+                    preferences: Preferences::default(),
                     version: VERSION,
                     profiles: vec![
                         profile("Legacy", None),
@@ -1151,6 +1231,7 @@ mod tests {
             .save(
                 1,
                 Snapshot {
+                    preferences: Preferences::default(),
                     version: VERSION,
                     profiles: vec![
                         profile("Legacy", None),
@@ -1180,6 +1261,7 @@ mod tests {
             let mut saved = SavedProfile::capture(&draft, std::iter::empty()).unwrap();
             saved.folder = Some(folder.clone());
             Snapshot {
+                preferences: Preferences::default(),
                 version: VERSION,
                 profiles: vec![saved],
             }

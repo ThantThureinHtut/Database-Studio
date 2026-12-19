@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory)][string]$Installer,
     [Parameter(Mandatory)][string]$ExecutableHash,
-    [string]$ExpectedVersion
+    [string]$ExpectedVersion,
+    [string]$ThemeCatalogHash
 )
 
 $ErrorActionPreference = 'Stop'
@@ -24,6 +25,17 @@ if ($setup.ExitCode -ne 0) {
 }
 if ((Get-FileHash $exe).Hash -ne $ExecutableHash) { throw 'Installed executable differs from the preview binary.' }
 if (!(Test-Path (Join-Path $installRoot 'LICENSE'))) { throw 'Missing installed license.' }
+if ($ThemeCatalogHash) {
+    $themePack = Join-Path $installRoot 'themes\bearded'
+    if ((Get-FileHash (Join-Path $themePack 'catalog.json')).Hash -ne $ThemeCatalogHash) {
+        throw 'Installed theme catalog differs from the verified portable copy.'
+    }
+    foreach ($name in ('LICENSE', 'NOTICE.txt', 'upstream-source.tar.gz')) {
+        if (!(Test-Path (Join-Path $themePack $name) -PathType Leaf)) {
+            throw "Missing installed theme resource: $name"
+        }
+    }
+}
 
 if (!(Test-Path $shortcut)) { throw 'Missing Start menu shortcut.' }
 $shell = New-Object -ComObject WScript.Shell

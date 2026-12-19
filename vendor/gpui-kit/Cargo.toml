@@ -1,0 +1,19 @@
+# DataStudio's macOS build of the Apache-2.0 GPUI Kit facade.
+# See README.md for the manifest changes.
+[package]
+name = "datastudio-macos-kit"
+version = "0.12.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/longbridge/gpui-kit"
+publish = false
+
+[dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.15" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", default-features = false, features = ["font-kit"] }
+gpui-base = { version = "=0.12.0", default-features = false, features = ["gpui-pre"] }
+gpui-component = { version = "=0.12.0", default-features = false, features = ["gpui-pre", "tree-sitter-sql"] }
+gpui-kit-assets = { version = "=0.12.0", default-features = false, features = ["gpui-pre"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSView", "objc2-quartz-core"] }
+objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["CALayer", "CAMetalLayer"] }
+raw-window-handle = "=0.6.2"

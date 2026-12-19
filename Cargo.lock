@@ -1447,12 +1447,14 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
 name = "datastudio"
-version = "0.1.1-preview.1"
+version = "0.2.0-preview.1"
 dependencies = [
  "anyhow",
  "async-native-tls",
+ "datastudio-macos-kit",
  "futures-util",
  "gpui-kit",
+ "libc",
  "libsqlite3-sys",
  "lsp-types",
  "mongodb",
@@ -1460,18 +1462,36 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "redis",
+ "regex",
  "reqwest",
+ "ring",
  "rustix",
  "rustls",
  "semver",
  "serde",
  "serde_json",
  "sqlx",
+ "tempfile",
  "tiberius",
  "tokio",
  "tokio-util",
+ "tree-sitter",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "datastudio-macos-kit"
+version = "0.12.0"
+dependencies = [
+ "gpui-base",
+ "gpui-component",
+ "gpui-kit-assets",
+ "gpui-pre",
+ "gpui-pre-platform",
+ "objc2-app-kit 0.3.2",
+ "objc2-quartz-core 0.3.2",
+ "raw-window-handle",
 ]
 
 [[package]]

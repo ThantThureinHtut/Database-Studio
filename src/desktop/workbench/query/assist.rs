@@ -1,4 +1,5 @@
 mod schema;
+pub(super) use schema::identifier;
 
 use super::{CompletionColumns, Workbench};
 use crate::desktop::{demo, live_catalog::Object, profile::Engine};
@@ -46,13 +47,15 @@ const REDIS_COMMANDS: &[&str] = &[
 ];
 
 pub(super) fn configure(
-    engine: Engine,
+    key: super::QueryKey,
     profile: usize,
     owner: WeakEntity<Workbench>,
     editor: &mut EditorState,
     cx: &mut Context<EditorState>,
 ) {
+    let engine = key.engine();
     editor.lsp_mut().completion_provider = Some(Rc::new(LocalCompletion {
+        key,
         engine,
         profile,
         owner,
@@ -66,6 +69,7 @@ pub(super) fn configure(
 }
 
 struct LocalCompletion {
+    key: super::QueryKey,
     engine: Engine,
     profile: usize,
     owner: WeakEntity<Workbench>,
@@ -90,6 +94,7 @@ impl CompletionProvider for LocalCompletion {
         let text = text.clone();
         let owner = self.owner.clone();
         let profile = self.profile;
+        let key = self.key;
         window.spawn(cx, async move |cx| {
             let items = owner
                 .read_with(cx, |view, _| {
@@ -100,7 +105,7 @@ impl CompletionProvider for LocalCompletion {
                     if let Some(source) = source.filter(|profile| !profile.draft.live) {
                         return suggestions(source.draft.engine, &text, offset, invoked);
                     }
-                    let live = source.and_then(|profile| profile.live_completion_schema());
+                    let live = source.and_then(|p| p.completion_in(p.query_database(key)));
                     live_sql_suggestions(engine, &text, offset, invoked, live)
                 })
                 .unwrap_or_default();
@@ -178,6 +183,13 @@ impl<'a> CompletionAt<'a> {
 
     fn add(&mut self, label: &str, detail: &str, kind: CompletionItemKind, replacement: &str) {
         if self.items.len() == MAX_ITEMS || !self.matches(label) {
+            return;
+        }
+        self.offer(label, detail, kind, replacement);
+    }
+
+    fn offer(&mut self, label: &str, detail: &str, kind: CompletionItemKind, replacement: &str) {
+        if self.items.len() >= MAX_ITEMS {
             return;
         }
         let start = self
@@ -291,6 +303,70 @@ fn sql_keywords(engine: Engine, at: &mut CompletionAt<'_>) {
         CompletionItemKind::KEYWORD,
     );
     at.words(SQL_KEYWORDS, "SQL keyword", CompletionItemKind::KEYWORD);
+    let prefix = at.prefix();
+    if at.items.is_empty()
+        && (3..=10).contains(&prefix.len())
+        && prefix.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        for candidate in [
+            "SELECT",
+            "WHERE",
+            "FROM",
+            "JOIN",
+            "HAVING",
+            "ORDER",
+            "GROUP",
+            "DISTINCT",
+            "OFFSET",
+            dialect_keyword,
+        ] {
+            if one_typo(at.prefix().as_bytes(), candidate.as_bytes()) {
+                at.offer(
+                    candidate,
+                    "Correct spelling",
+                    CompletionItemKind::KEYWORD,
+                    candidate,
+                );
+            }
+        }
+    }
+    if at.prefix().is_empty()
+        && at
+            .before_word()
+            .split_whitespace()
+            .last()
+            .is_some_and(|word| {
+                word.eq_ignore_ascii_case("GROUP") || word.eq_ignore_ascii_case("ORDER")
+            })
+    {
+        at.items.clear();
+        at.add("BY", "Complete clause", CompletionItemKind::KEYWORD, "BY");
+    }
+}
+
+// ASCII keywords only. Compare one missing, extra, substituted or transposed letter.
+fn one_typo(a: &[u8], b: &[u8]) -> bool {
+    if a.len().abs_diff(b.len()) > 1 {
+        return false;
+    }
+    let n = a
+        .iter()
+        .zip(b)
+        .take_while(|(x, y)| x.eq_ignore_ascii_case(y))
+        .count();
+    let (a, b) = (&a[n..], &b[n..]);
+    match a.len().cmp(&b.len()) {
+        std::cmp::Ordering::Greater => a[1..].eq_ignore_ascii_case(b),
+        std::cmp::Ordering::Less => a.eq_ignore_ascii_case(&b[1..]),
+        std::cmp::Ordering::Equal => {
+            !a.is_empty()
+                && (a[1..].eq_ignore_ascii_case(&b[1..])
+                    || (a.len() > 1
+                        && a[0].eq_ignore_ascii_case(&b[1])
+                        && a[1].eq_ignore_ascii_case(&b[0])
+                        && a[2..].eq_ignore_ascii_case(&b[2..])))
+        }
+    }
 }
 
 fn in_sql_literal_or_comment(before: &str, engine: Engine) -> bool {
@@ -324,9 +400,23 @@ fn in_sql_literal_or_comment(before: &str, engine: Engine) -> bool {
     delimiter.is_some()
 }
 
+fn native_spelling(at: &mut CompletionAt<'_>, words: &[&str]) {
+    if !at.items.is_empty()
+        || !(3..=12).contains(&at.prefix().len())
+        || !at.prefix().bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        return;
+    }
+    for word in words {
+        if one_typo(at.prefix().as_bytes(), word.as_bytes()) {
+            at.offer(word, "Correct spelling", CompletionItemKind::KEYWORD, word);
+        }
+    }
+}
+
 fn redis_suggestions(at: &mut CompletionAt<'_>, invoked: bool) {
     let before = at.before_word().trim();
-    if before.eq_ignore_ascii_case("GET") {
+    if before.eq_ignore_ascii_case("GET") || before.eq_ignore_ascii_case("TYPE") {
         at.words(&["demo:greeting"], "Sample key", CompletionItemKind::VALUE);
     } else if before.is_empty() && (!at.prefix().is_empty() || invoked) {
         at.add("GET", "Redis command", CompletionItemKind::KEYWORD, "GET");
@@ -336,6 +426,8 @@ fn redis_suggestions(at: &mut CompletionAt<'_>, invoked: bool) {
             CompletionItemKind::SNIPPET,
             Engine::Redis.editor().2,
         );
+        at.add("TYPE", "Redis command", CompletionItemKind::KEYWORD, "TYPE");
+        native_spelling(at, &["GET", "TYPE"]);
     }
 }
 
@@ -353,6 +445,14 @@ fn mongo_suggestions(at: &mut CompletionAt<'_>, invoked: bool) {
             CompletionItemKind::SNIPPET,
             Engine::Mongo.editor().2,
         );
+        if at.items.is_empty() && one_typo(at.prefix().as_bytes(), b"find") {
+            at.offer(
+                "find · sample customers",
+                "Correct spelling",
+                CompletionItemKind::SNIPPET,
+                Engine::Mongo.editor().2,
+            );
+        }
         return;
     }
 
@@ -376,12 +476,14 @@ fn mongo_suggestions(at: &mut CompletionAt<'_>, invoked: bool) {
             "Sample field",
             CompletionItemKind::FIELD,
         );
-    } else if before_quote.is_empty() || before_quote.ends_with('{') {
+    } else if before_quote.is_empty() || before_quote.ends_with('{') || before_quote.ends_with(',')
+    {
         at.words(
             &["collection", "projection", "limit"],
             "Find property",
             CompletionItemKind::PROPERTY,
         );
+        native_spelling(at, &["collection", "projection", "limit"]);
     }
 }
 
@@ -493,6 +595,37 @@ mod tests {
     }
 
     #[test]
+    fn corrects_keywords_without_touching_values() {
+        for (source, expected) in [
+            ("SELETC", "SELECT"),
+            ("SELCT", "SELECT"),
+            ("SELECT x FORM", "FROM"),
+            ("SELECT x ORDER ", "BY"),
+        ] {
+            let items = live_sql_suggestions(
+                Engine::Sqlite,
+                &Rope::from(source),
+                source.len(),
+                true,
+                None,
+            );
+            assert_eq!(text_edit(&items[0]).new_text, expected);
+        }
+        for source in ["SELECT 'SELCT", "-- SELCT", "SELECT /* SELCT"] {
+            assert!(
+                live_sql_suggestions(
+                    Engine::Sqlite,
+                    &Rope::from(source),
+                    source.len(),
+                    true,
+                    None
+                )
+                .is_empty()
+            );
+        }
+    }
+
+    #[test]
     fn sql_completion_matches_case_and_replaces_the_whole_word() {
         for engine in [
             Engine::Postgres,
@@ -535,6 +668,14 @@ mod tests {
             ["SELECT"]
         );
         assert!(live("SELECT * FROM cus").is_empty());
+    }
+
+    #[test]
+    fn native_spelling_only_corrects_commands_or_properties() {
+        assert_eq!(list(Engine::Redis, "tyep", 4)[0].label, "TYPE");
+        assert!(list(Engine::Redis, "GET tyep", 8).is_empty());
+        assert_eq!(list(Engine::Mongo, r#"{"limti"#, 7)[0].label, "limit");
+        assert!(list(Engine::Mongo, r#"{"collection":"limti"#, 20).is_empty());
     }
 
     #[test]

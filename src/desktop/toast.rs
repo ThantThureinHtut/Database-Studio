@@ -5,7 +5,6 @@ use gpui_kit::{
         Root, RootPlugin, Toast, ToastManager, ToastMotion, ToastOptions, ToastTransitionStatus,
     },
     component::{ActiveTheme, Icon, Theme, label::Label},
-    prelude::FluentBuilder,
     *,
 };
 use std::{
@@ -15,15 +14,12 @@ use std::{
 
 const SLOT_COUNT: usize = 3;
 const MAX_PENDING: usize = 7;
-const FADE_IN: Duration = Duration::from_millis(160);
-const FADE_OUT: Duration = Duration::from_millis(150);
 const AUTO_HIDE: Duration = Duration::from_secs(5);
 const CLOCK_INTERVAL: Duration = Duration::from_millis(40);
 const INSET: Pixels = px(12.);
-const TOP: Pixels = px(44.);
-const CARD_HEIGHT: Pixels = px(68.);
+const CARD_HEIGHT: Pixels = px(72.);
 const CARD_GAP: Pixels = px(8.);
-const MAX_WIDTH: Pixels = px(374.);
+const MAX_WIDTH: Pixels = px(360.);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Severity {
@@ -125,8 +121,8 @@ impl ToastQueue {
     fn new() -> Self {
         Self {
             visible: ToastManager::new(ToastMotion {
-                duration: FADE_IN,
-                exit_duration: FADE_OUT + CLOCK_INTERVAL,
+                duration: Duration::ZERO,
+                exit_duration: Duration::ZERO,
                 ..ToastMotion::default()
             }),
             pending: VecDeque::new(),
@@ -158,11 +154,25 @@ impl ToastQueue {
                 .push(self.next_id, VisibleToast { slot, message }, options, now);
         }
     }
+
+    fn dismiss(&mut self, id: usize, now: Instant) -> bool {
+        if !self.visible.dismiss(&id, now) {
+            return false;
+        }
+        self.visible.advance(now, true);
+        self.fill_slots(now);
+        true
+    }
+}
+
+fn bottom_inset() -> Pixels {
+    super::workbench::FOOTER_HEIGHT + INSET
 }
 
 fn toast_bounds(viewport: Size<Pixels>, slot: usize) -> Bounds<Pixels> {
     let width = (viewport.width - INSET * 2.).clamp(px(0.), MAX_WIDTH);
-    let top = TOP + (CARD_HEIGHT + CARD_GAP) * slot;
+    let top = (viewport.height - bottom_inset() - CARD_HEIGHT - (CARD_HEIGHT + CARD_GAP) * slot)
+        .max(px(0.));
     Bounds::new(
         point(viewport.width - INSET - width, top),
         size(width, CARD_HEIGHT),
@@ -177,11 +187,7 @@ struct ToastLayer {
 
 impl ToastLayer {
     fn dismiss(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .queue
-            .visible
-            .dismiss(&id, cx.background_executor().now())
-        {
+        if self.queue.dismiss(id, cx.background_executor().now()) {
             self.start_clock(window, cx);
             cx.notify();
         }
@@ -237,18 +243,12 @@ impl Render for ToastLayer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let viewport = window.viewport_size();
-        div().children(self.queue.visible.iter().map(|(&id, toast, phase)| {
+        div().children(self.queue.visible.iter().map(|(&id, toast, _)| {
             let (label, icon, accent) = toast.message.severity.appearance(theme);
             let bounds = toast_bounds(viewport, toast.slot);
             let surface = toast_surface(theme.popover, accent, theme.mode.is_dark());
-            let message_ink = if toast.message.severity == Severity::Error {
-                accent
-            } else {
-                theme.foreground
-            };
-            let closing = phase == ToastTransitionStatus::Ending;
-            let card = Toast::new(("toast", id))
-                .transition_status(phase)
+            Toast::new(("toast", id))
+                .transition_status(ToastTransitionStatus::Present)
                 .aria_label(label)
                 .track_focus(&self.focus[toast.slot])
                 .tab_stop(false)
@@ -260,18 +260,18 @@ impl Render for ToastLayer {
                 .h(bounds.size.height)
                 .rounded(px(9.))
                 .border_1()
-                .border_l_4()
-                .border_color(accent)
+                .border_color(theme.border.blend(accent.alpha(0.22)))
+                .shadow_md()
                 .bg(surface)
                 .flex()
                 .items_center()
-                .gap_2()
-                .px_3()
-                .py_2()
+                .gap(px(10.))
+                .px(px(12.))
+                .py(px(8.))
                 .font_family(theme.font_family.clone())
                 .child(
                     div()
-                        .size(px(26.))
+                        .size(px(28.))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
@@ -288,20 +288,21 @@ impl Render for ToastLayer {
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_size(px(13.))
+                                .line_height(px(16.))
                                 .text_color(accent)
                                 .child(label),
                         )
                         .child(
                             div()
-                                .id("toast-message")
+                                .id(("toast-message", id))
                                 .mt(px(2.))
-                                .max_h(px(32.))
+                                .max_h(px(34.))
                                 .overflow_y_scroll()
                                 .child(
                                     Label::new(toast.message.text.clone())
                                         .text_size(px(13.))
-                                        .line_height(px(15.))
-                                        .text_color(message_ink),
+                                        .line_height(px(17.))
+                                        .text_color(theme.foreground),
                                 ),
                         ),
                 )
@@ -317,41 +318,34 @@ impl Render for ToastLayer {
                     if event.is_middle_click() {
                         layer.dismiss(id, window, cx);
                     }
-                }));
-            if cx.reduce_motion() || phase == ToastTransitionStatus::Present {
-                card.when(closing, |card| card.opacity(0.))
-                    .into_any_element()
-            } else {
-                card.with_animation(
-                    (
-                        if closing {
-                            "toast-fade-out"
-                        } else {
-                            "toast-fade-in"
-                        },
-                        id,
-                    ),
-                    Animation::new(if closing { FADE_OUT } else { FADE_IN }),
-                    move |card, progress| {
-                        card.opacity(if closing { 1. - progress } else { progress })
-                    },
-                )
-                .into_any_element()
-            }
+                }))
         }))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AUTO_HIDE, CLOCK_INTERVAL, FADE_IN, FADE_OUT, ToastMessage, ToastQueue, toast_bounds,
-    };
-    use gpui_kit::{base::ToastTransitionStatus, px, size};
+    use super::{AUTO_HIDE, ToastMessage, ToastQueue, toast_bounds};
+    use gpui_kit::{px, size};
     use std::time::Instant;
 
     #[test]
-    fn dismissing_a_toast_keeps_the_other_cards_in_place() {
+    fn notifications_stack_above_the_footer_and_fit_narrow_windows() {
+        for width in [300., 1280.] {
+            let viewport = size(px(width), px(640.));
+            let mut bottom = viewport.height - super::bottom_inset();
+            for slot in 0..super::SLOT_COUNT {
+                let card = toast_bounds(viewport, slot);
+                assert_eq!(card.bottom(), bottom);
+                assert_eq!(card.right(), viewport.width - super::INSET);
+                assert!(card.left() >= super::INSET);
+                bottom = card.top() - super::CARD_GAP;
+            }
+        }
+    }
+
+    #[test]
+    fn dismissing_a_toast_frees_its_slot_immediately_and_keeps_other_cards_in_place() {
         let start = Instant::now();
         let mut queue = ToastQueue::new();
         for text in ["First", "Second", "Third", "Queued"] {
@@ -360,21 +354,8 @@ mod tests {
         assert_eq!(queue.pending.len(), 1);
         let viewport = size(px(850.), px(600.));
         let second_position = toast_bounds(viewport, queue.visible.get(&2).unwrap().slot);
-        queue.visible.dismiss(&1, start + FADE_IN);
-        assert_eq!(
-            queue.visible.iter().next().unwrap().2,
-            ToastTransitionStatus::Ending
-        );
-        assert!(
-            queue
-                .visible
-                .advance(start + FADE_IN + FADE_OUT, false)
-                .removed
-                .is_empty()
-        );
-        let end = start + FADE_IN + FADE_OUT + CLOCK_INTERVAL;
-        assert_eq!(queue.visible.advance(end, false).removed.len(), 1);
-        queue.fill_slots(end);
+        assert!(queue.dismiss(1, start));
+        assert!(queue.visible.get(&1).is_none());
 
         assert_eq!(
             toast_bounds(viewport, queue.visible.get(&2).unwrap().slot),
@@ -389,14 +370,13 @@ mod tests {
         let mut queue = ToastQueue::new();
         queue.push(ToastMessage::error("Automatic"), start);
         queue.push(ToastMessage::info("Persistent").persistent(), start);
-        queue.visible.advance(start + FADE_IN, false);
-        let after_pause = start + FADE_IN + AUTO_HIDE;
+        assert_eq!(queue.visible.advance(start, false).presented, vec![1, 2]);
+        let after_pause = start + AUTO_HIDE;
         assert!(queue.visible.advance(after_pause, true).ending.is_empty());
         let end = after_pause + AUTO_HIDE;
-        assert_eq!(queue.visible.advance(end, false).ending, vec![1]);
-        queue
-            .visible
-            .advance(end + FADE_OUT + CLOCK_INTERVAL, false);
+        let update = queue.visible.advance(end, false);
+        assert_eq!(update.ending, vec![1]);
+        assert_eq!(update.removed[0].0, 1);
         assert!(queue.visible.get(&2).is_some());
         assert_eq!(queue.visible.len(), 1);
     }

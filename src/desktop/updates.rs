@@ -1,3 +1,5 @@
+pub(super) mod download;
+
 use semver::Version;
 use serde::Deserialize;
 use std::time::Duration;
@@ -31,7 +33,7 @@ impl Target {
             Self::MacIntel => &[("Download DMG", "macos-x86_64.dmg")],
             Self::Windows => &[
                 ("Download Setup", "windows-x64-setup.exe"),
-                ("Download Portable", "windows-x64.exe"),
+                ("Download Portable", "windows-x64-portable.zip"),
             ],
             Self::Linux => &[
                 ("Download AppImage", "linux-x86_64.AppImage"),
@@ -48,8 +50,11 @@ pub(super) struct Update {
     pub notes_url: String,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Download {
+    pub name: String,
+    pub size: u64,
+    pub digest: Option<[u8; 32]>,
     pub label: &'static str,
     pub url: String,
 }
@@ -67,6 +72,27 @@ struct Asset {
     name: String,
     state: String,
     size: u64,
+    digest: Option<String>,
+}
+
+fn github_sha256(digest: &str) -> Option<[u8; 32]> {
+    let hex = digest.strip_prefix("sha256:")?;
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut bytes = [0; 32];
+    for (byte, pair) in bytes.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(bytes)
+}
+
+fn releases_from_response(body: &[u8], stable: bool) -> serde_json::Result<Vec<Release>> {
+    if stable {
+        serde_json::from_slice(body).map(|release| vec![release])
+    } else {
+        serde_json::from_slice(body)
+    }
 }
 
 fn find_update(installed: &Version, target: Target, releases: Vec<Release>) -> Option<Update> {
@@ -74,7 +100,8 @@ fn find_update(installed: &Version, target: Target, releases: Vec<Release>) -> O
         .into_iter()
         .filter_map(|release| {
             let version = Version::parse(release.tag_name.strip_prefix('v')?).ok()?;
-            if release.draft
+            if release.tag_name.len() > 80
+                || release.draft
                 || !version.build.is_empty()
                 || release.prerelease == version.pre.is_empty()
                 || (installed.pre.is_empty() && release.prerelease)
@@ -87,21 +114,26 @@ fn find_update(installed: &Version, target: Target, releases: Vec<Release>) -> O
                 release
                     .assets
                     .iter()
-                    .any(|asset| asset.name == name && asset.state == "uploaded" && asset.size > 0)
+                    .find(|asset| asset.name == name && asset.state == "uploaded" && asset.size > 0)
             };
-            if !uploaded("SHA256SUMS") {
-                return None;
-            }
+            uploaded("SHA256SUMS")?;
             let downloads = target
                 .packages()
                 .iter()
                 .map(|&(label, suffix)| {
-                    let name = format!("DataStudio-{version}-{suffix}");
-                    uploaded(&name).then(|| Download {
+                    let mut name = format!("DataStudio-{version}-{suffix}");
+                    if suffix == "windows-x64-portable.zip" && uploaded(&name).is_none() {
+                        name = format!("DataStudio-{version}-windows-x64.exe");
+                    }
+                    let asset = uploaded(&name)?;
+                    Some(Download {
+                        size: asset.size,
+                        digest: asset.digest.as_deref().and_then(github_sha256),
                         label,
                         url: format!(
                             "https://github.com/{PROJECT}/releases/download/v{version}/{name}"
                         ),
+                        name,
                     })
                 })
                 .collect::<Option<Vec<_>>>()?;
@@ -151,7 +183,7 @@ pub(super) async fn check(target: Target) -> anyhow::Result<Option<Update>> {
     Ok(find_update(
         &installed,
         target,
-        serde_json::from_slice(&body)?,
+        releases_from_response(&body, stable)?,
     ))
 }
 
@@ -172,9 +204,36 @@ mod tests {
                     name,
                     state: "uploaded".into(),
                     size: 100,
+                    digest: None,
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn github_returns_one_stable_release_and_a_list_for_preview_clients() {
+        let object = serde_json::json!({
+            "tag_name": "v2.1.0", "draft": false, "prerelease": false,
+            "assets": [
+                {"name": "SHA256SUMS", "state": "uploaded", "size": 72},
+                {"name": "DataStudio-2.1.0-macos-x86_64.dmg", "state": "uploaded", "size": 1024,
+                 "digest": format!("sha256:{}", "ab".repeat(32))}
+            ]
+        });
+        for (stable, json) in [(true, object.clone()), (false, serde_json::json!([object]))] {
+            let payload = serde_json::to_vec(&json).unwrap();
+            let list = releases_from_response(&payload, stable).unwrap();
+            let update = find_update(&Version::new(2, 0, 0), Target::MacIntel, list).unwrap();
+            assert_eq!(update.downloads[0].digest, Some([0xab; 32]));
+            assert_eq!(update.downloads[0].size, 1024);
+            assert_eq!(
+                update.downloads[0].name,
+                "DataStudio-2.1.0-macos-x86_64.dmg"
+            );
+            assert!(releases_from_response(&payload, !stable).is_err());
+        }
+        assert!(github_sha256("sha256:00").is_none());
+        assert!(github_sha256(&format!("sha256:{}", "xx".repeat(32))).is_none());
     }
 
     #[test]
@@ -205,8 +264,16 @@ mod tests {
         assert_eq!(update.downloads.len(), 2);
         assert_eq!(
             update.downloads[1].url,
-            "https://github.com/ThantThureinHtut/Database-Studio/releases/download/v2.1.0/DataStudio-2.1.0-windows-x64.exe"
+            "https://github.com/ThantThureinHtut/Database-Studio/releases/download/v2.1.0/DataStudio-2.1.0-windows-x64-portable.zip"
         );
+    }
+
+    #[test]
+    fn windows_update_can_still_offer_the_legacy_portable_executable() {
+        let mut legacy = release("v2.1.0", false, Target::Windows);
+        legacy.assets.last_mut().unwrap().name = "DataStudio-2.1.0-windows-x64.exe".into();
+        let update = find_update(&Version::new(2, 0, 0), Target::Windows, vec![legacy]).unwrap();
+        assert!(update.downloads[1].url.ends_with("-windows-x64.exe"));
     }
 
     #[test]

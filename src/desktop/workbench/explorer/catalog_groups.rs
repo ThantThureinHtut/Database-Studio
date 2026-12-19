@@ -1,6 +1,6 @@
 use crate::desktop::{chrome::ExplorerIcon, profile::Engine};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(in crate::desktop::workbench) enum Category {
     Data,
     Views,
@@ -20,10 +20,13 @@ pub(in crate::desktop::workbench) enum Category {
     Collations,
     LinkedServers,
     ServerPrincipals,
+    SqliteCollations,
+    Modules,
+    SqliteRoutines,
 }
 
 impl Category {
-    pub(super) const COUNT: usize = Self::ServerPrincipals as usize + 1;
+    pub(super) const COUNT: usize = Self::SqliteRoutines as usize + 1;
     pub(super) const MAX_ITEMS: usize = 3;
 
     pub(super) fn namespace(engine: Engine) -> &'static [Self] {
@@ -50,6 +53,7 @@ impl Category {
         match engine {
             Engine::Postgres => &[Self::UsersAndRoles, Self::Tablespaces],
             Engine::Mysql => &[Self::UsersAndRoles],
+            Engine::Sqlite => &[Self::SqliteCollations, Self::Modules, Self::SqliteRoutines],
             Engine::SqlServer => &[
                 Self::Collations,
                 Self::LinkedServers,
@@ -68,7 +72,8 @@ impl Category {
             },
             Self::Views => "Views",
             Self::MaterializedViews => "Materialized Views",
-            Self::Routines => "Routines",
+            Self::Routines | Self::SqliteRoutines => "Routines",
+            Self::Modules => "Modules",
             Self::Sequences => "Sequences",
             Self::Types => "Types",
             Self::Triggers => "Triggers",
@@ -80,7 +85,7 @@ impl Category {
             Self::Assemblies => "Assemblies",
             Self::Filegroups => "Filegroups",
             Self::DatabasePrincipals => "Database Principals",
-            Self::Collations => "Collations",
+            Self::Collations | Self::SqliteCollations => "Collations",
             Self::LinkedServers => "Linked Servers",
             Self::ServerPrincipals => "Server Principals",
         }
@@ -94,6 +99,9 @@ impl Category {
                 | Self::Collations
                 | Self::LinkedServers
                 | Self::ServerPrincipals
+                | Self::SqliteCollations
+                | Self::Modules
+                | Self::SqliteRoutines
         )
     }
 
@@ -104,12 +112,16 @@ impl Category {
         )
     }
 
-    // These are seeded only in the SQL Server offline catalog.
+    // Static examples for the offline catalog only.
     pub(super) fn items(self) -> &'static [&'static str] {
         match self {
+            Self::Extensions => &["plpgsql"],
             Self::Assemblies => &["Demo.Types"],
             Self::Filegroups => &["PRIMARY", "ReportingData"],
             Self::DatabasePrincipals => &["dbo", "db_datareader", "db_datawriter"],
+            Self::SqliteCollations => &["BINARY", "NOCASE", "RTRIM"],
+            Self::Modules => &["fts5", "rtree"],
+            Self::SqliteRoutines => &["abs", "count", "length"],
             Self::Collations => &["French_CI_AS", "Japanese_CI_AS"],
             Self::LinkedServers => &["ReportingLink"],
             Self::ServerPrincipals => &["public", "securityadmin"],
@@ -119,10 +131,11 @@ impl Category {
 
     pub(super) fn item_icon(self) -> Option<ExplorerIcon> {
         Some(match self {
-            Self::Assemblies => ExplorerIcon::Ddl,
+            Self::Extensions | Self::Assemblies => ExplorerIcon::Ddl,
             Self::Filegroups => ExplorerIcon::Filegroup,
             Self::DatabasePrincipals | Self::ServerPrincipals => ExplorerIcon::Principal,
-            Self::Collations => ExplorerIcon::Collation,
+            Self::Collations | Self::SqliteCollations => ExplorerIcon::Collation,
+            Self::Modules | Self::SqliteRoutines => ExplorerIcon::Ddl,
             Self::LinkedServers => ExplorerIcon::Collection,
             _ => return None,
         })

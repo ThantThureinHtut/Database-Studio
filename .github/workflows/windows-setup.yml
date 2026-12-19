@@ -38,7 +38,7 @@ jobs:
         run: |
           $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
           $out = New-Item -ItemType Directory -Force 'target\windows-setup'
-          & $iscc "/DPayloadDir=$env:DATASTUDIO_PAYLOAD" "/O$($out.FullName)" 'packaging\windows\DataStudio.iss'
+          & $iscc "/DPayloadDir=$env:DATASTUDIO_PAYLOAD" '/DLegacyPreview=1' "/O$($out.FullName)" 'packaging\windows\DataStudio.iss'
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with code $LASTEXITCODE." }
           $file = Join-Path $out.FullName $env:SETUP_NAME
           $digest = (Get-FileHash $file).Hash.ToLowerInvariant()

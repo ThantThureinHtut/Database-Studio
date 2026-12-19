@@ -2,7 +2,7 @@ use crate::desktop::chrome::command;
 use crate::desktop::status::{Notice, State as Status, Target as StatusTarget};
 use crate::desktop::{
     catalog,
-    demo::relationships::{Direction, EDGES, Edge, Endpoint, Enforcement, Preview, TableId},
+    demo::relationships::{Direction, EDGES, Edge, Enforcement, Preview, TableId},
     profile::{Field, ProfileDraft},
 };
 use gpui_kit::assets::IconName as Glyph;
@@ -17,11 +17,15 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::rc::Rc;
 
-const DIAGRAM_WIDTH: f32 = 510.;
-const DIAGRAM_HEIGHT: f32 = 322.;
-const CARD_WIDTH: f32 = 154.;
-const HEADER_HEIGHT: f32 = 28.;
-const FIELD_HEIGHT: f32 = 22.;
+mod appearance;
+mod finder;
+mod graph;
+pub(in crate::desktop) mod trace;
+use crate::desktop::theme::Accent;
+use gpui_kit::component::Icon;
+pub(in crate::desktop) use graph::Graph;
+use graph::{HEAD, Pos, ROW, WIDTH};
+use std::cell::Cell;
 
 struct Scope {
     label: SharedString,
@@ -53,92 +57,51 @@ struct Related {
     focus: FocusHandle,
 }
 
-/// Positions and segments are computed once for the bounded sample graph.
-struct Diagram {
-    cards: [Point<Pixels>; 4],
-    connections: [Vec<Bounds<Pixels>>; EDGES.len()],
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    Table(usize),
+    Column(usize, usize),
+    Key(usize),
+    Virtual(usize),
 }
 
-impl Diagram {
-    fn new() -> Self {
-        let cards = [
-            point(px(16.), px(12.)),
-            point(px(16.), px(113.)),
-            point(px(16.), px(235.)),
-            point(px(338.), px(106.)),
-        ];
-        let lanes = [px(288.), px(238.), px(266.)];
-        let center = |endpoint: Endpoint| {
-            let sum: usize = endpoint.columns.iter().sum();
-            let average = sum as f32 / endpoint.columns.len() as f32;
-            cards[endpoint.table as usize].y + px(HEADER_HEIGHT + FIELD_HEIGHT * (average + 0.5))
-        };
-        let connections = std::array::from_fn(|index| {
-            let edge = &EDGES[index];
-            let parent = cards[edge.parent.table as usize].x + px(CARD_WIDTH);
-            let child = cards[edge.child.table as usize].x;
-            let start = center(edge.parent);
-            let end = center(edge.child);
-            let lane = lanes[index];
-            let segments = [
-                Bounds::new(point(parent, start), size(lane - parent, px(1.))),
-                Bounds::new(
-                    point(lane, start.min(end)),
-                    size(px(1.), (start - end).abs()),
-                ),
-                Bounds::new(point(lane, end), size(child - lane, px(1.))),
-            ];
-            if edge.enforcement == Enforcement::Enforced {
-                return segments.to_vec();
-            }
-            segments
-                .into_iter()
-                .flat_map(|segment| {
-                    let horizontal = segment.size.height <= px(1.);
-                    let length = if horizontal {
-                        segment.size.width
-                    } else {
-                        segment.size.height
-                    };
-                    (0..f32::from(length) as usize)
-                        .step_by(8)
-                        .map(move |offset| {
-                            let offset = px(offset as f32);
-                            let dash = (length - offset).min(px(5.));
-                            if horizontal {
-                                Bounds::new(
-                                    segment.origin + point(offset, px(0.)),
-                                    size(dash, px(1.)),
-                                )
-                            } else {
-                                Bounds::new(
-                                    segment.origin + point(px(0.), offset),
-                                    size(px(1.), dash),
-                                )
-                            }
-                        })
-                })
-                .collect()
-        });
-        Self { cards, connections }
-    }
-}
+impl EventEmitter<trace::Inspect> for Relationships {}
 
 pub struct Relationships {
+    inspection: trace::Actions,
+    pending: Option<(trace::Inspect, Pos)>,
     connection: SharedString,
     status_target: StatusTarget,
     scopes: Vec<Scope>,
     scope: usize,
-    diagram: Rc<Diagram>,
-    diagram_scroll: ScrollHandle,
+    graph: Rc<Graph>,
+    overlay: Option<trace::Overlay>,
+    issue: Option<&'static str>,
+    live: bool,
+    at: Vec<Pos>,
+    pan: Pos,
+    zoom: f32,
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+    drag: Option<(Option<usize>, Pos)>,
+    keys: bool,
+    selected: Option<Pick>,
+    picks: Vec<Pick>,
+    suggestions: bool,
+    cursor: usize,
+    search_bounds: Rc<Cell<Bounds<Pixels>>>,
+    details: bool,
     filter: Entity<InputState>,
     _filter_changes: Subscription,
-    filtered: Vec<usize>,
-    key_focus: [FocusHandle; EDGES.len()],
+    filtered: Vec<Pick>,
     browse_focus: FocusHandle,
     surface_focus: FocusHandle,
-    selected: Option<usize>,
     related: Option<Related>,
+}
+fn pos(p: Point<Pixels>) -> Pos {
+    point(p.x.into(), p.y.into())
+}
+fn pixels(p: Pos) -> Point<Pixels> {
+    point(px(p.x), px(p.y))
 }
 
 impl Relationships {
@@ -150,110 +113,308 @@ impl Relationships {
     ) -> Self {
         let filter = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Filter keys")
+                .placeholder("Find a table, column or key")
                 .validate(|value, _| value.len() <= 128)
         });
-        let changes = cx.subscribe(&filter, |view, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                view.refilter(cx);
-            }
+        let changes =
+            cx.subscribe_in(
+                &filter,
+                window,
+                |view, _, event: &InputEvent, w, cx| match event {
+                    InputEvent::Change => {
+                        view.refilter(cx);
+                        view.suggestions = !view.filter.read(cx).value().trim().is_empty();
+                    }
+                    InputEvent::PressEnter { shift, .. } => {
+                        if view.suggestions {
+                            view.choose(view.cursor, *shift, w, cx);
+                        } else {
+                            view.step(!shift);
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                },
+            );
+        let graph = Rc::new(if profile.live {
+            Graph::default()
+        } else {
+            Graph::demo()
         });
         let mut view = Self {
             connection: profile.value(Field::Name).to_owned().into(),
             status_target,
-            scopes: Scope::visible(profile),
+            scopes: if profile.live {
+                vec![]
+            } else {
+                Scope::visible(profile)
+            },
             scope: 0,
-            diagram: Rc::new(Diagram::new()),
-            diagram_scroll: ScrollHandle::new(),
+            live: profile.live,
+            at: graph.arrange(false),
+            graph,
+            overlay: None,
+            inspection: trace::Actions::default(),
+            pending: None,
+            issue: None,
+            pan: point(42., 36.),
+            zoom: 1.,
+            bounds: Rc::default(),
+            drag: None,
+            keys: false,
+            selected: None,
+            picks: vec![],
+            suggestions: false,
+            cursor: 0,
+            search_bounds: Rc::default(),
+            details: false,
             filter,
             _filter_changes: changes,
-            filtered: Vec::new(),
-            key_focus: std::array::from_fn(|_| cx.focus_handle()),
+            filtered: vec![],
             browse_focus: cx.focus_handle(),
             surface_focus: cx.focus_handle(),
-            selected: None,
             related: None,
         };
         view.refilter(cx);
         view
     }
 
-    pub fn entry_focus(&self, cx: &App) -> Option<FocusHandle> {
-        self.has_fixture()
-            .then(|| self.filter.read(cx).focus_handle(cx))
-    }
-
-    fn has_fixture(&self) -> bool {
-        self.scopes
-            .get(self.scope)
-            .is_some_and(|scope| scope.has_fixture)
-    }
-
-    fn refilter(&mut self, cx: &mut Context<Self>) {
-        let filter = self.filter.read(cx).value().to_ascii_lowercase();
-        self.filtered = if self.has_fixture() {
-            EDGES
-                .iter()
-                .enumerate()
-                .filter_map(|(index, edge)| edge.matches(&filter).then_some(index))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        if self
-            .selected
-            .is_some_and(|index| !self.filtered.contains(&index))
-        {
-            self.selected = None;
-            self.related = None;
+    pub(in crate::desktop) fn enable_inspection(
+        &mut self,
+        actions: impl Iterator<Item = (trace::Inspect, Vec<usize>)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.inspection = trace::Actions::default();
+        for (action, left) in actions {
+            match action {
+                trace::Inspect::Output(i) => {
+                    self.inspection.outputs.insert(i);
+                }
+                trace::Inspect::Join(i) => {
+                    self.inspection.joins.insert(i, left);
+                }
+            }
         }
+        self.pending = None;
         cx.notify();
     }
 
-    fn select_scope(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index != self.scope && index < self.scopes.len() {
-            self.scope = index;
-            self.selected = None;
-            self.related = None;
-            self.diagram_scroll.set_offset(point(px(0.), px(0.)));
-            self.refilter(cx);
+    fn inspect_at(&self, pick: Pick, header_x: Option<f32>) -> Option<trace::Inspect> {
+        match pick {
+            Pick::Table(i)
+                if self.inspection.joins.contains_key(&i)
+                    && (header_x.is_some_and(|x| x >= WIDTH - 47.)
+                        || !self.inspection.outputs.contains(&i)) =>
+            {
+                Some(trace::Inspect::Join(i))
+            }
+            Pick::Table(i) if self.inspection.outputs.contains(&i) => {
+                Some(trace::Inspect::Output(i))
+            }
+            Pick::Key(k) => {
+                let edge = self.graph.links.get(k)?;
+                if edge.relation == graph::Relation::Flow {
+                    return None;
+                }
+                self.inspection.edge(edge.child, edge.parent)
+            }
+            _ => None,
         }
     }
 
-    fn select_key(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.filtered.contains(&index) {
-            if self.selected != Some(index) {
-                self.selected = Some(index);
-                self.related = None;
+    pub(in crate::desktop) fn preview_ink(index: usize, cx: &App) -> Hsla {
+        appearance::table_ink(index, cx)
+    }
+    pub(in crate::desktop) fn focus_source(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.overlay.is_some() && index < self.graph.tables.len() {
+            if self.selected == Some(Pick::Table(index)) {
+                self.select(None);
+                self.reset();
+            } else {
+                self.reveal(Pick::Table(index));
             }
-            self.key_focus[index].focus(window, cx);
             cx.notify();
         }
     }
 
-    fn navigate_keys(
+    pub(in crate::desktop) fn show_trace(
         &mut self,
-        index: usize,
-        event: &KeyDownEvent,
-        window: &mut Window,
+        trace: &trace::Trace,
+        engine: crate::desktop::profile::Engine,
+        catalog: Option<&Graph>,
         cx: &mut Context<Self>,
     ) {
-        if event.keystroke.modifiers.modified() {
+        let empty = Graph::default();
+        let catalog = if !self.live && self.scopes.iter().any(|s| s.has_fixture) {
+            &self.graph
+        } else {
+            catalog.unwrap_or(&empty)
+        };
+        let (graph, overlay) = trace.project(catalog, engine);
+        self.graph = Rc::new(graph);
+        // A large set diagram adds branch cards. Start with the fields
+        // involved in the query so the final result stays in view.
+        self.keys = trace.compact(&self.graph);
+        self.overlay = Some(overlay);
+        self.select(None);
+        self.filtered.clear();
+        self.drag = None;
+        self.pending = None;
+        self.reset();
+        cx.notify();
+    }
+
+    pub(in crate::desktop) fn set_live(
+        &mut self,
+        source: Result<Rc<Graph>, &'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        match source {
+            Ok(g) if Rc::ptr_eq(&self.graph, &g) => return,
+            Err(reason) if self.issue == Some(reason) => return,
+            Ok(g) => {
+                self.graph = g;
+                self.issue = None;
+            }
+            Err(reason) => {
+                self.graph = Rc::default();
+                self.issue = Some(reason);
+            }
+        }
+        self.select(None);
+        self.drag = None;
+        self.pending = None;
+        self.reset();
+        self.refilter(cx);
+    }
+
+    pub fn entry_focus(&self, _: &App) -> Option<FocusHandle> {
+        Some(self.surface_focus.clone())
+    }
+
+    fn select_scope(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.scope = index;
+        self.select(None);
+        self.reset();
+        cx.notify();
+    }
+    fn select(&mut self, pick: Option<Pick>) {
+        if self.selected != pick {
+            self.related = None;
+        }
+        self.selected = pick;
+        self.picks = pick.into_iter().collect();
+        self.suggestions = false;
+    }
+    fn toggle(&mut self, pick: Pick) {
+        self.related = None;
+        if let Some(i) = self.picks.iter().position(|p| *p == pick) {
+            self.picks.remove(i);
+        } else {
+            self.picks.push(pick);
+        }
+        self.selected = self.picks.last().copied();
+        self.suggestions = false;
+    }
+    fn sample(&self) -> Option<usize> {
+        match self.selected? {
+            Pick::Key(i) => self.graph.links[i].sample,
+            Pick::Virtual(i) => Some(i),
+            _ => None,
+        }
+    }
+    fn reset(&mut self) {
+        self.at = match &self.overlay {
+            Some(t) if !t.order.is_empty() => self.graph.arrange_flow(&t.order, self.keys),
+            _ => self.graph.arrange(self.keys),
+        };
+        self.fit();
+    }
+    fn fit(&mut self) {
+        self.pan = point(42., 36.);
+        self.zoom = 1.;
+        let center = self.center();
+        if center.x > 0. && !self.at.is_empty() {
+            let mut left = self.at.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+            let mut right = self
+                .at
+                .iter()
+                .map(|p| p.x + WIDTH)
+                .fold(f32::NEG_INFINITY, f32::max);
+            for route in self.graph.routes(&self.at, self.keys) {
+                left = left.min(route.points[1].x);
+                right = right.max(route.points[1].x);
+            }
+            let width = right - left;
+            let top = self.at.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+            let height = self
+                .at
+                .iter()
+                .zip(&self.graph.tables)
+                .map(|(p, t)| p.y + t.height(self.keys))
+                .fold(0., f32::max);
+            let height = height - top;
+            self.zoom = ((center.x * 2. - 32.) / width)
+                .min(((center.y * 2. - 36.) / height).max(0.65))
+                .clamp(0.45, 1.);
+            self.pan = point(
+                (center.x - width * self.zoom * 0.5).max(16.) - left * self.zoom,
+                (center.y - height * self.zoom * 0.5).max(18.) - top * self.zoom,
+            );
+        }
+    }
+    fn zoom_at(&mut self, factor: f32, anchor: Pos) {
+        let z = (self.zoom * factor).clamp(0.35, 2.);
+        self.pan = anchor - (anchor - self.pan) * (z / self.zoom);
+        self.zoom = z;
+    }
+    fn center(&self) -> Pos {
+        let b = self.bounds.get();
+        point(f32::from(b.size.width) / 2., f32::from(b.size.height) / 2.)
+    }
+    fn reveal(&mut self, pick: Pick) {
+        self.select(Some(pick));
+        let focus = match pick {
+            Pick::Table(i) => {
+                self.at[i] + point(WIDTH / 2., self.graph.tables[i].height(self.keys) / 2.)
+            }
+            Pick::Key(i) => {
+                let e = &self.graph.links[i];
+                let a = self.at[e.child];
+                let b = self.at[e.parent];
+                (a + b) * 0.5 + point(WIDTH / 2., HEAD + ROW)
+            }
+            Pick::Column(i, c) => {
+                if self.keys && !self.graph.tables[i].fields[c].key() {
+                    self.keys = false;
+                    self.reset();
+                }
+                self.at[i] + point(WIDTH / 2., self.graph.tables[i].port(c, self.keys))
+            }
+            Pick::Virtual(_) => return,
+        };
+        let current = focus * self.zoom + self.pan;
+        let center = self.center();
+        if current.x < WIDTH * self.zoom * 0.5
+            || current.x > center.x * 2. - WIDTH * self.zoom * 0.5
+            || current.y < HEAD
+            || current.y > center.y * 2. - HEAD
+        {
+            self.pan = center - focus * self.zoom;
+        }
+    }
+    fn step(&mut self, forward: bool) {
+        if self.filtered.is_empty() {
             return;
         }
-        let Some(current) = self.filtered.iter().position(|&key| key == index) else {
-            return;
+        let n = self.filtered.len();
+        let i = self.filtered.iter().position(|p| Some(*p) == self.selected);
+        let index = if forward {
+            i.map_or(0, |i| (i + 1) % n)
+        } else {
+            i.map_or(n - 1, |i| (i + n - 1) % n)
         };
-        let last = self.filtered.len() - 1;
-        let next = match event.keystroke.key.as_str() {
-            "up" => current.saturating_sub(1),
-            "down" => (current + 1).min(last),
-            "home" => 0,
-            "end" => last,
-            _ => return,
-        };
-        self.select_key(self.filtered[next], window, cx);
-        cx.stop_propagation();
+        self.reveal(self.filtered[index]);
     }
 
     fn close_related(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -268,7 +429,7 @@ impl Relationships {
     }
 
     fn open_related(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected.is_some() {
+        if self.sample().is_some() {
             let focus = cx.focus_handle();
             if window.last_input_was_keyboard() {
                 focus.focus(window, cx);
@@ -297,7 +458,7 @@ impl Relationships {
     }
 
     fn choose_source(&mut self, row: usize, cx: &mut Context<Self>) {
-        if let (Some(key), Some(related)) = (self.selected, &mut self.related) {
+        if let (Some(key), Some(related)) = (self.sample(), &mut self.related) {
             related.preview = EDGES[key].related(related.direction, row);
             related.source = related.preview.as_ref().map(|_| row);
             cx.notify();
@@ -317,12 +478,14 @@ impl Relationships {
             .flex_wrap()
             .items_center()
             .gap_2()
-            .child(Label::new(self.connection.clone()).font_weight(FontWeight::SEMIBOLD))
+            .when(self.scopes.is_empty(), |row| {
+                row.child(Label::new(self.connection.clone()).font_weight(FontWeight::SEMIBOLD))
+            })
             .children(self.scopes.get(selected).map(|scope| {
                 Button::new("relationship-scope")
                     .small()
                     .outline()
-                    .label(scope.label.clone())
+                    .label(format!("{}  /  {}", self.connection, scope.label))
                     .accessibility_label(format!("Relationship namespace, {}", scope.label))
                     .dropdown_menu(move |menu, _, _| {
                         scopes
@@ -342,212 +505,6 @@ impl Relationships {
                             })
                     })
             }))
-    }
-
-    fn key_list(&self, cx: &Context<Self>) -> Div {
-        column()
-            .flex_grow(1.)
-            .flex_basis(px(188.))
-            .gap_2()
-            .child(
-                Input::new(&self.filter)
-                    .small()
-                    .aria_label("Filter foreign keys"),
-            )
-            .children(self.filtered.is_empty().then(|| {
-                Notice::new(Status::Empty, self.status_target)
-                    .detail("No keys match the filter.")
-                    .render("relationship-no-keys", None, cx)
-            }))
-            .children(self.filtered.iter().map(|&index| {
-                let edge = &EDGES[index];
-                div()
-                    .id(("relationship-key-row", index))
-                    .on_key_down(cx.listener(move |view, event, window, cx| {
-                        view.navigate_keys(index, event, window, cx)
-                    }))
-                    .child(
-                        Button::new(("relationship-key", index))
-                            .small()
-                            .ghost()
-                            .w_full()
-                            .track_focus(&self.key_focus[index])
-                            .accessibility_label(format!(
-                                "{} · {}",
-                                edge.key,
-                                edge.enforcement.label()
-                            ))
-                            .toggled(self.selected == Some(index))
-                            .child(
-                                column()
-                                    .items_start()
-                                    .gap_0p5()
-                                    .w_full()
-                                    .child(div().text_size(px(12.)).truncate().child(edge.key))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(if edge.enforcement == Enforcement::Virtual {
-                                                "Virtual relationship"
-                                            } else {
-                                                "Enforced foreign key"
-                                            }),
-                                    ),
-                            )
-                            .h(px(42.))
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.select_key(index, window, cx)
-                            })),
-                    )
-            }))
-    }
-
-    fn diagram(&self, cx: &Context<Self>) -> impl IntoElement {
-        let selected = self.selected;
-        let layout = Rc::clone(&self.diagram);
-        let stroke = cx.theme().input;
-        let (accent, _) = diagram_highlight(cx);
-        let lines = canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| {
-                let paint = |window: &mut Window, index: usize, color, expand| {
-                    for segment in &layout.connections[index] {
-                        let mut line = *segment;
-                        line.origin += bounds.origin;
-                        if expand {
-                            line = line.dilate(px(1.));
-                        }
-                        window.paint_quad(fill(line, color));
-                    }
-                };
-                for index in 0..layout.connections.len() {
-                    if selected != Some(index) {
-                        paint(window, index, stroke, false);
-                    }
-                }
-                if let Some(index) = selected {
-                    paint(window, index, accent, true);
-                }
-            },
-        );
-        div()
-            .id("relationship-diagram")
-            .min_w_0()
-            .flex_grow(2.)
-            .flex_basis(px(510.))
-            .h(px(DIAGRAM_HEIGHT))
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded_md()
-            .bg(cx.theme().muted)
-            .overflow_x_scroll()
-            .track_scroll(&self.diagram_scroll)
-            .child(
-                div()
-                    .relative()
-                    .w(px(DIAGRAM_WIDTH))
-                    .h(px(DIAGRAM_HEIGHT))
-                    .flex_shrink_0()
-                    .child(lines.absolute().top_0().left_0().size_full())
-                    .children(TableId::ALL.into_iter().map(|id| self.card(id, cx))),
-            )
-    }
-
-    fn card(&self, id: TableId, cx: &Context<Self>) -> Div {
-        let at = self.diagram.cards[id as usize];
-        let table = id.table();
-        let (highlight, fill) = diagram_highlight(cx);
-        let active = |column| {
-            self.selected
-                .is_some_and(|index| EDGES[index].endpoint_selected(id, column))
-        };
-        column()
-            .absolute()
-            .top(at.y)
-            .left(at.x)
-            .w(px(CARD_WIDTH))
-            .border_l_1()
-            .border_r_1()
-            .border_color(cx.theme().border)
-            .rounded_sm()
-            .overflow_hidden()
-            .bg(cx.theme().background)
-            .child(
-                div()
-                    .h(px(HEADER_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .px_2()
-                    .bg(cx.theme().sidebar)
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(table.name),
-            )
-            .children(table.columns.iter().enumerate().map(|(index, field)| {
-                let role = if field.primary {
-                    Some("PK")
-                } else {
-                    EDGES
-                        .iter()
-                        .find(|edge| edge.child.table == id && edge.child.columns.contains(&index))
-                        .map(|edge| match edge.enforcement {
-                            Enforcement::Enforced => "FK",
-                            Enforcement::Virtual => "Virtual",
-                        })
-                };
-                div()
-                    .h(px(FIELD_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_size(px(11.))
-                    .when(active(index), |row| {
-                        row.bg(fill).border_color(highlight).text_color(highlight)
-                    })
-                    .child(field.name)
-                    .children(role.map(|role| {
-                        div()
-                            .text_size(px(10.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(role)
-                    }))
-            }))
-    }
-
-    fn key_summary(&self, edge: &Edge, cx: &Context<Self>) -> Div {
-        column()
-            .gap_2()
-            .child(
-                Label::new(format!(
-                    "{} · {} → {}",
-                    edge.key,
-                    edge.child.label(),
-                    edge.parent.label()
-                ))
-                .font_weight(FontWeight::SEMIBOLD),
-            )
-            .child(
-                Label::new(match edge.enforcement {
-                    Enforcement::Enforced => {
-                        "Enforced foreign key · One parent can have many referencing rows."
-                    }
-                    Enforcement::Virtual => {
-                        "Virtual relationship · The database does not enforce this link."
-                    }
-                })
-                .text_color(cx.theme().muted_foreground),
-            )
-            .child(div().flex().children(self.related.is_none().then(|| {
-                command("browse-related", Glyph::Link2, "Browse related rows")
-                    .primary()
-                    .track_focus(&self.browse_focus)
-                    .on_click(cx.listener(|view, _, window, cx| view.open_related(window, cx)))
-            })))
     }
 
     fn related(&self, edge: &Edge, related: &Related, cx: &Context<Self>) -> Div {
@@ -689,69 +646,445 @@ impl Relationships {
     }
 }
 
-impl Render for Relationships {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let root = column()
-            .id("relationships-workspace")
-            .track_focus(&self.surface_focus)
-            .tab_stop(false)
-            .gap_3()
-            .child(self.heading(cx))
-            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
-                    if view.related.is_some() {
-                        view.close_related(window, cx);
-                    } else if view.selected.take().is_some() {
-                        cx.notify();
-                    } else {
-                        return;
-                    }
-                    cx.stop_propagation();
+impl Relationships {
+    fn start_drag(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.surface_focus.focus(window, cx);
+        let p = (pos(event.position - self.bounds.get().origin) - self.pan) / self.zoom;
+        let mut picked = None;
+        let mut drag = None;
+        for (i, &a) in self.at.iter().enumerate().rev() {
+            let t = &self.graph.tables[i];
+            let local = p - a;
+            if !(0.0..=WIDTH).contains(&local.x) || !(0.0..=t.height(self.keys)).contains(&local.y)
+            {
+                continue;
+            }
+            picked = Some(Pick::Table(i));
+            if local.y < HEAD {
+                drag = Some(i);
+            } else if let Some((c, _)) = t.visible(self.keys).nth(((local.y - HEAD) / ROW) as usize)
+            {
+                picked = Some(Pick::Column(i, c));
+                let mut choices = self
+                    .graph
+                    .links
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.includes(i, c));
+                if let Some((k, _)) = choices.next()
+                    && choices.next().is_none()
+                {
+                    picked = Some(Pick::Key(k));
                 }
-            }));
-        if !self.has_fixture() {
-            let detail = if self.scopes.is_empty() {
-                "Add a schema in Connection settings → Catalog."
-            } else {
-                "No foreign keys in this sample schema."
-            };
-            return root.child(
-                Notice::new(Status::Empty, self.status_target)
-                    .detail(detail)
-                    .render("relationship-empty-scope", None, cx),
-            );
+            }
+            break;
         }
-        let edge = self.selected.map(|index| &EDGES[index]);
-        root.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_start()
-                .gap_3()
-                .child(self.key_list(cx))
-                .child(self.diagram(cx)),
-        )
-        .when_some(edge, |root, edge| {
-            root.child(self.key_summary(edge, cx)).children(
-                self.related
-                    .as_ref()
-                    .map(|related| self.related(edge, related, cx)),
+        let line = picked.is_none();
+        if line {
+            picked = self
+                .graph
+                .routes(&self.at, self.keys)
+                .iter()
+                .find(|r| r.hit(p, 5. / self.zoom))
+                .map(|r| Pick::Key(r.index));
+        }
+        // Only a plain click on a header or JOIN line requests rows.
+        // Selecting a column, dragging and multi-selection stay local.
+        self.pending = None;
+        if (drag.is_some() || line)
+            && !event.modifiers.modified()
+            && let Some(action) =
+                picked.and_then(|pick| self.inspect_at(pick, drag.map(|i| (p - self.at[i]).x)))
+        {
+            self.pending = Some((action, pos(event.position)));
+        }
+        self.suggestions = false;
+        if let Some(pick) = picked {
+            if event.modifiers.shift || event.modifiers.platform || event.modifiers.control {
+                self.toggle(pick);
+            } else if !self.picks.contains(&pick) || drag.is_none() {
+                self.select(Some(pick));
+            }
+        } else {
+            self.select(None);
+        }
+        self.drag = Some((drag, pos(event.position)));
+        cx.notify();
+    }
+
+    fn diagram(&self, cx: &Context<Self>) -> impl IntoElement {
+        let z = self.zoom;
+        let offset = self.pan;
+        let mut paths = self.graph.routes(&self.at, self.keys);
+        let colors = appearance::colors(&self.graph, &self.picks);
+        let quiet = self.overlay.is_none() && self.picks.is_empty();
+        let styles: Vec<_> = self
+            .graph
+            .links
+            .iter()
+            .enumerate()
+            .map(|(k, e)| (e.relation, colors[k]))
+            .collect();
+        paths.sort_by_key(|r| styles[r.index].1.is_some());
+        let bounds = self.bounds.clone();
+        let weak = cx.entity().downgrade();
+        let lines = canvas(
+            |_, _, _| (),
+            move |b, _, window, cx| {
+                let previous = bounds.replace(b).size;
+                if previous != b.size && b.size.width > px(0.) {
+                    window.on_next_frame(move |_, cx| {
+                        let _ = weak.update(cx, |v, cx| {
+                            v.fit();
+                            cx.notify();
+                        });
+                    });
+                }
+                for r in &paths {
+                    let (relation, slot) = styles[r.index];
+                    let points = r.points.map(|p| b.origin + pixels(p * z + offset));
+                    if points.iter().all(|p| p.y < b.top())
+                        || points.iter().all(|p| p.y > b.bottom())
+                        || points.iter().all(|p| p.x < b.left())
+                        || points.iter().all(|p| p.x > b.right())
+                    {
+                        continue;
+                    }
+                    appearance::stroke(
+                        window,
+                        cx,
+                        points,
+                        z,
+                        relation,
+                        (slot, quiet),
+                        paths.len() > 1,
+                    );
+                }
+            },
+        );
+        let view = self.bounds.get().size;
+        let extent = |v: Pixels| {
+            if v > px(0.) {
+                f32::from(v) + 100.
+            } else {
+                1600.
+            }
+        };
+        div()
+            .id("relationship-diagram")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .cursor(if self.drag.is_some() {
+                CursorStyle::ClosedHand
+            } else {
+                CursorStyle::OpenHand
+            })
+            .bg(cx.theme().muted.alpha(0.38))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::start_drag))
+            .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, cx| {
+                if let Some((table, last)) = v.drag {
+                    if !e.dragging() {
+                        v.drag = None;
+                        v.pending = None;
+                    } else {
+                        if let Some((_, start)) = v.pending {
+                            let motion = pos(e.position) - start;
+                            if motion.x.abs().max(motion.y.abs()) < 4. {
+                                return;
+                            }
+                            v.pending = None;
+                        }
+                        let delta = pos(e.position) - last;
+                        if let Some(i) = table {
+                            v.at[i] += delta / v.zoom;
+                        } else {
+                            v.pan += delta;
+                        }
+                        v.drag = Some((table, pos(e.position)));
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|v, e: &MouseUpEvent, _, cx| {
+                    v.drag = None;
+                    if let Some((action, start)) = v.pending.take() {
+                        let motion = pos(e.position) - start;
+                        if motion.x.abs().max(motion.y.abs()) < 4. && !e.modifiers.modified() {
+                            cx.emit(action);
+                        }
+                    }
+                    cx.notify();
+                }),
             )
-        })
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|v, _, _, cx| {
+                    v.pending = None;
+                    if v.drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_scroll(cx.listener(|v, e: &ScrollEvent, _, cx| {
+                let d = pos(e.delta.pixel_delta(px(28.)));
+                if e.modifiers.control || e.modifiers.platform {
+                    v.zoom_at((d.y * 0.005).exp(), pos(e.position - v.bounds.get().origin));
+                } else if e.modifiers.shift && d.x == 0. {
+                    v.pan.x += d.y;
+                } else {
+                    v.pan += d;
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .child(lines.absolute().top_0().left_0().size_full())
+            .children(self.at.iter().enumerate().filter_map(|(i, a)| {
+                let p = *a * z + offset;
+                (p.x + WIDTH * z >= 0.
+                    && p.y + self.graph.tables[i].height(self.keys) * z >= 0.
+                    && p.x < extent(view.width)
+                    && p.y < extent(view.height))
+                .then(|| self.card(i, &colors, cx))
+            }))
+    }
+
+    fn controls(&self, cx: &Context<Self>) -> Div {
+        let zoom = |id, label, name: &'static str, factor| {
+            Button::new(id)
+                .small()
+                .ghost()
+                .label(label)
+                .accessibility_label(name)
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.zoom_at(factor, v.center());
+                    cx.notify();
+                }))
+        };
+        div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .when(self.overlay.is_some(), |bar| {
+                bar.child(
+                    Icon::new(Glyph::Table)
+                        .size(px(15.))
+                        .text_color(cx.theme().warning),
+                )
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("Data flow"))
+                .child(div().flex_1())
+                .child(
+                    Button::new("join-used")
+                        .small()
+                        .outline()
+                        .label("Used only")
+                        .toggled(self.keys)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.keys = !v.keys;
+                            v.reset();
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(self.overlay.is_none(), |bar| {
+                bar.child(self.heading(cx).max_w(px(260.)).overflow_hidden())
+                    .child(div().flex_1())
+                    .child(self.finder(cx))
+                    .child(
+                        Button::new("er-keys")
+                            .small()
+                            .outline()
+                            .label("Keys only")
+                            .toggled(self.keys)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.keys = !v.keys;
+                                v.fit();
+                                cx.notify();
+                            })),
+                    )
+            })
+            .when(self.overlay.is_none(), |bar| {
+                bar.child(
+                    Button::new("er-details")
+                        .small()
+                        .ghost()
+                        .label("Details")
+                        .toggled(self.details)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.details = !v.details;
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(div().mx_1().w(px(1.)).h(px(16.)).bg(cx.theme().border))
+            .child(zoom("er-minus", "−", "Zoom out", 1. / 1.2))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .child(format!("{:.0}%", self.zoom * 100.)),
+            )
+            .child(zoom("er-plus", "+", "Zoom in", 1.2))
+            .child(
+                Button::new("er-arrange")
+                    .small()
+                    .ghost()
+                    .label("Reset layout")
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        if v.overlay.is_some() {
+                            v.select(None);
+                        }
+                        v.reset();
+                        cx.notify();
+                    })),
+            )
     }
 }
 
+impl Render for Relationships {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let root = column()
+            .id("relationships-workspace")
+            .size_full()
+            .track_focus(&self.surface_focus)
+            .tab_stop(false)
+            .capture_key_down(cx.listener(Self::search_keys))
+            .on_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| {
+                if e.keystroke.modifiers.modified() {
+                    return;
+                }
+                match e.keystroke.key.as_str() {
+                    "escape" if v.overlay.is_some() && v.picks.is_empty() => return,
+                    "escape" if v.related.is_some() => v.close_related(window, cx),
+                    "escape" => {
+                        v.select(None);
+                        v.surface_focus.focus(window, cx);
+                    }
+                    _ if !v.surface_focus.is_focused(window) || v.graph.tables.is_empty() => return,
+                    "enter" if v.overlay.is_some() => {
+                        if let Some(action) = v.selected.and_then(|pick| v.inspect_at(pick, None)) {
+                            cx.emit(action);
+                        } else {
+                            return;
+                        }
+                    }
+                    "down" => v.step(true),
+                    "up" => v.step(false),
+                    "home" => v.reset(),
+                    "-" => v.zoom_at(1. / 1.2, v.center()),
+                    "=" | "+" => v.zoom_at(1.2, v.center()),
+                    _ => return,
+                }
+                cx.notify();
+                cx.stop_propagation();
+            }));
+        if let Some(trace) = &self.overlay {
+            let legend = div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap_3()
+                .px_2()
+                .py_1()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .text_color(cx.theme().muted_foreground)
+                .text_size(px(11.))
+                .when(
+                    trace.declared > 0
+                        || self
+                            .graph
+                            .tables
+                            .iter()
+                            .any(|t| t.fields.iter().any(|f| f.key())),
+                    |r| r.child("PK  Primary key").child("FK  Foreign key"),
+                )
+                .when(!trace.labels.is_empty(), |r| r.child("→  Output"))
+                .when(
+                    self.graph
+                        .links
+                        .iter()
+                        .any(|e| e.relation == graph::Relation::Compare),
+                    |r| r.child("– –  SQL comparison"),
+                )
+                .when(trace.incomplete, |r| {
+                    let warning = trace.missing_column.as_ref().map_or_else(
+                        || "Partial mapping · Check SQL".to_owned(),
+                        |name| format!("Column missing from catalog · {name}"),
+                    );
+                    r.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(cx.theme().warning)
+                            .child(warning),
+                    )
+                });
+            return root
+                .child(self.controls(cx))
+                .child(self.diagram(cx))
+                .child(legend);
+        }
+        if self.issue.is_some()
+            || self.graph.tables.is_empty()
+            || !self.live && !self.scopes.get(self.scope).is_some_and(|s| s.has_fixture)
+        {
+            return root.child(self.heading(cx).p_2()).child(
+                Notice::new(Status::Empty, self.status_target)
+                    .detail(self.issue.unwrap_or(
+                        "No tables in this scope. Check the connection and catalog selection.",
+                    ))
+                    .render("relationship-empty-scope", None, cx),
+            );
+        }
+        root.child(self.controls(cx))
+            .when(self.graph.limited, |root| {
+                root.child(
+                    div()
+                        .px_3()
+                        .text_size(px(12.))
+                        .text_color(cx.theme().warning)
+                        .child("Partial catalog · Some columns or connections are unavailable."),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(column().flex_1().min_h_0().child(self.diagram(cx)))
+                    .when(self.details, |row| {
+                        row.child(
+                            div()
+                                .id("er-inspector")
+                                .w(px(262.))
+                                .border_l_1()
+                                .border_color(cx.theme().border)
+                                .overflow_y_scroll()
+                                .child(self.inspector(cx)),
+                        )
+                    }),
+            )
+            .child(self.status_line(cx))
+            .when(
+                self.suggestions && self.filter.read(cx).focus_handle(cx).is_focused(window),
+                |root| root.child(self.matches(cx)),
+            )
+    }
+}
 fn column() -> Div {
     div().flex().flex_col().min_w_0()
 }
-
-fn diagram_highlight(cx: &App) -> (Hsla, Hsla) {
-    (cx.theme().ring, cx.theme().accent)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{CARD_WIDTH, DIAGRAM_HEIGHT, DIAGRAM_WIDTH, Diagram, Scope, TableId, px};
+    use super::Scope;
     use crate::desktop::{
         catalog,
         demo::Action,
@@ -775,26 +1108,5 @@ mod tests {
             profile.select_engine(engine);
             assert!(!Action::Relationships.allowed_for(&profile));
         }
-    }
-
-    #[test]
-    fn diagrams_fit_the_fixed_canvas_and_virtual_links_use_dashes() {
-        let diagram = Diagram::new();
-        for id in TableId::ALL {
-            let card = diagram.cards[id as usize];
-            assert!(card.x + px(CARD_WIDTH) <= px(DIAGRAM_WIDTH));
-            let height =
-                super::HEADER_HEIGHT + super::FIELD_HEIGHT * id.table().columns.len() as f32;
-            assert!(card.y + px(height) <= px(DIAGRAM_HEIGHT));
-        }
-        for route in &diagram.connections {
-            for segment in route {
-                assert!(segment.right() <= px(DIAGRAM_WIDTH));
-                assert!(segment.bottom() <= px(DIAGRAM_HEIGHT));
-            }
-        }
-        assert_eq!(diagram.connections[0].len(), 3);
-        assert_eq!(diagram.connections[1].len(), 3);
-        assert!(diagram.connections[2].len() > 3);
     }
 }

@@ -1,8 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" stroke-width=".875">
-  <g fill="currentColor" fill-opacity=".22" stroke="currentColor">
-    <rect x="5.5" y="1.5" width="5" height="4" rx=".75"/>
-    <rect x="1.5" y="9.5" width="5" height="4" rx=".75"/>
-    <rect x="9.5" y="9.5" width="5" height="4" rx=".75"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" stroke="currentColor" stroke-width=".95">
+  <path d="M4 7.5v-3h5.5M7 10.5h2.5" fill="none" stroke-linejoin="round"/>
+  <g fill="currentColor" fill-opacity=".22">
+    <rect x="1.5" y="7.5" width="6" height="6" rx=".75"/>
+    <rect x="10.5" y="2.5" width="4" height="4" rx=".65"/>
+    <rect x="10.5" y="9.5" width="4" height="4" rx=".65"/>
   </g>
-  <path d="M8 5.5v2m-4 2v-2h8v2" fill="none" stroke="currentColor" stroke-linejoin="round"/>
 </svg>

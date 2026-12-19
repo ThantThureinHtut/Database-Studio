@@ -111,6 +111,13 @@ pub struct ColumnSnapshot {
     pub(super) generation: u64,
     pub(super) row_count: usize,
     pub fields: Vec<FieldDraft>,
+    pub(super) missing: Vec<bool>,
+}
+
+impl ColumnSnapshot {
+    pub fn needs_value(&self, index: usize) -> bool {
+        self.row_count != 0 && self.missing.get(index).copied().unwrap_or(true)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,6 +175,7 @@ pub enum Draft {
     EditColumns {
         original: ColumnSnapshot,
         fields: Vec<FieldDraft>,
+        fill: Vec<Option<String>>,
     },
     CreateKey {
         name: String,
@@ -285,11 +293,15 @@ impl Draft {
                 validate_fields(engine, fields, false, None)?;
             }
             Self::AddFields(fields) => validate_fields(engine, fields, true, table_columns)?,
-            Self::EditColumns { original, fields } => {
+            Self::EditColumns {
+                original,
+                fields,
+                fill,
+            } => {
                 if !relational(engine) {
                     return Err(Error::Denied);
                 }
-                validate_column_edits(engine, &original.fields, fields)?;
+                validate_column_edits(engine, original, fields, fill)?;
             }
             Self::CreateKey {
                 name,
@@ -350,6 +362,7 @@ pub enum Error {
     FieldCount,
     FieldType,
     RequiredField,
+    ColumnFill,
     NoColumnChanges,
     IdentityColumn,
     KeyName,
@@ -371,6 +384,7 @@ impl Error {
             Self::FieldCount => "Add between 1 and 12 columns or fields.",
             Self::FieldType => "Choose a type supported by this engine.",
             Self::RequiredField => "New columns in the sample table must allow NULL.",
+            Self::ColumnFill => "Enter a valid value for the empty rows in each required column.",
             Self::NoColumnChanges => "Edit or add a column before reviewing.",
             Self::IdentityColumn => "Keep the row ID type and required setting.",
             Self::KeyName => "Use demo: followed by letters, digits, hyphens or underscores.",
@@ -475,9 +489,11 @@ fn validate_fields(
 
 fn validate_column_edits(
     engine: Engine,
-    original: &[FieldDraft],
+    snapshot: &ColumnSnapshot,
     fields: &[FieldDraft],
+    fill: &[Option<String>],
 ) -> Result<(), Error> {
+    let original = &snapshot.fields;
     if original.is_empty() || fields.len() < original.len() || fields.len() > MAX_COLUMNS {
         return Err(Error::FieldCount);
     }
@@ -502,11 +518,22 @@ fn validate_column_edits(
         {
             return Err(Error::FieldType);
         }
-        if field.required && index >= original.len() {
-            return Err(Error::RequiredField);
+        if field.required
+            && snapshot.needs_value(index)
+            && original.get(index).is_none_or(|before| !before.required)
+        {
+            let value = fill
+                .get(index)
+                .and_then(Option::as_deref)
+                .ok_or(Error::ColumnFill)?;
+            check_value(value)?;
+            if value.trim().is_empty() || !super::rows::fits_column_type(engine, value, field.kind)
+            {
+                return Err(Error::ColumnFill);
+            }
         }
     }
-    if original == fields {
+    if original.as_slice() == fields {
         return Err(Error::NoColumnChanges);
     }
     Ok(())
@@ -538,7 +565,28 @@ impl Plan {
 
     pub fn column_edits(&self) -> Option<(&ColumnSnapshot, &[FieldDraft])> {
         match &self.draft {
-            Draft::EditColumns { original, fields } => Some((original, fields)),
+            Draft::EditColumns {
+                original, fields, ..
+            } => Some((original, fields)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn fill_value(&self, index: usize) -> Option<&str> {
+        match &self.draft {
+            Draft::EditColumns {
+                original,
+                fields,
+                fill,
+            } if fields.get(index).is_some_and(|field| field.required)
+                && original.needs_value(index)
+                && original
+                    .fields
+                    .get(index)
+                    .is_none_or(|field| !field.required) =>
+            {
+                fill.get(index).and_then(Option::as_deref)
+            }
             _ => None,
         }
     }
@@ -565,9 +613,20 @@ impl Plan {
     }
 
     pub fn text(&self) -> String {
-        let engine = self.target.engine;
-        let ns = self.target.namespace;
-        let object = self.target.object();
+        self.target.describe(&self.draft)
+    }
+}
+impl Target {
+    pub fn ddl(&self, fields: Vec<FieldDraft>) -> String {
+        self.describe(&Draft::Create {
+            name: self.object().to_owned(),
+            fields,
+        })
+    }
+    fn describe(&self, draft: &Draft) -> String {
+        let engine = self.engine;
+        let ns = self.namespace;
+        let object = self.object();
         let (open, close) = quote_pair(engine);
         let quote = |name: &str| format!("{open}{name}{close}");
         let qualified = |name| format!("{}.{}", quote(ns), quote(name));
@@ -582,7 +641,7 @@ impl Plan {
             format!("{} {}{required}", quote(&field.name), field.kind)
         };
         let mongo = || format!("db.getSiblingDB(\"{ns}\")");
-        match &self.draft {
+        match draft {
             Draft::Database {
                 name,
                 first_collection,
@@ -653,7 +712,9 @@ impl Plan {
                     .collect::<Vec<_>>()
                     .join("\n")
             }
-            Draft::EditColumns { original, fields } => {
+            Draft::EditColumns {
+                original, fields, ..
+            } => {
                 let state = |field: &FieldDraft| {
                     let nulls = if field.required { "NOT NULL" } else { "NULL" };
                     format!("{} {} {nulls}", quote(&field.name), field.kind)

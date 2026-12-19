@@ -1,4 +1,5 @@
 use super::Tool;
+use super::explorer::table_folders::TableLocation;
 use super::{Tab, Workbench, WorkspaceProfile, pane, table_controls};
 use crate::desktop::{
     demo::{
@@ -127,6 +128,7 @@ impl Workbench {
         &mut self,
         table: TableRef,
         plan: &Plan,
+        folder: Option<TableLocation>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
@@ -139,6 +141,11 @@ impl Workbench {
             return Err("The target changed. Open a fresh review.");
         }
         if let Some((name, fields)) = plan.table_definition() {
+            if folder.is_some_and(|location| {
+                !profile.table_folders[table.engine as usize].has_location(location, table.engine)
+            }) {
+                return Err("The destination folder is no longer available.");
+            }
             if profile
                 .object_results
                 .as_ref()
@@ -161,6 +168,7 @@ impl Workbench {
                 rows: Rows::empty_table(table.engine, fields),
             });
             let id = TableId(tables.len());
+            profile.table_folders[table.engine as usize].place(id, folder);
             profile.tool = None;
             profile.definition_revision.invalidate();
             self.open_demo_table(table.profile, id, window, cx);
@@ -334,7 +342,7 @@ impl Workbench {
             name,
             "The demo table will return to its original rows and columns.".into(),
             (rows.count() > 0).then_some("Pending changes will be removed."),
-            "Restore table",
+            "Restore",
             window,
             cx,
         );

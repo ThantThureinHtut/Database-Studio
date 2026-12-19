@@ -27,6 +27,7 @@ impl WorkspaceProfile {
         let engine = self.draft.engine;
         Some(match node {
             NodeKind::Profile => (self.draft.value(Field::Name), None),
+            NodeKind::Database => (self.search_database_name(), Some(ExplorerIcon::Database)),
             NodeKind::DatabaseObjects => ("Database Objects", Some(ExplorerIcon::DatabaseObjects)),
             NodeKind::ServerObjects => ("Server Objects", Some(ExplorerIcon::ServerObjects)),
             NodeKind::CatalogFolder(category) => (category.name(engine), Some(folder_icon)),
@@ -36,7 +37,7 @@ impl WorkspaceProfile {
             NodeKind::Namespace => (
                 self.catalog_namespace_name(),
                 Some(if Self::database_is_namespace(engine) {
-                    ExplorerIcon::DatabaseObjects
+                    ExplorerIcon::Database
                 } else {
                     ExplorerIcon::Schema
                 }),
@@ -61,7 +62,7 @@ impl WorkspaceProfile {
         matches!(engine, Engine::Mysql | Engine::Mongo | Engine::Redis)
     }
 
-    pub(super) fn catalog_namespace_name(&self) -> &str {
+    pub(in crate::desktop::workbench) fn catalog_namespace_name(&self) -> &str {
         let engine = self.draft.engine;
         if Self::database_is_namespace(engine) {
             self.search_database_name()
@@ -70,7 +71,7 @@ impl WorkspaceProfile {
         }
     }
 
-    fn search_database_name(&self) -> &str {
+    pub(super) fn search_database_name(&self) -> &str {
         let configured = if self.draft.engine == Engine::Sqlite {
             Path::new(self.draft.value(Field::File))
                 .file_name()
@@ -90,6 +91,45 @@ impl WorkspaceProfile {
         }
     }
 
+    pub(in crate::desktop::workbench) fn hash_search_catalog(
+        &self,
+        state: &mut impl std::hash::Hasher,
+    ) {
+        use std::hash::Hash;
+        self.explorer.live.hash_search_rows(state);
+        self.search_database_name().hash(state);
+        self.draft.live.hash(state);
+        if !self.draft.live {
+            self.draft.catalog_scope.includes_default().hash(state);
+            let engine = self.draft.engine as usize;
+            let layout = &self.table_folders[engine];
+            let names = std::iter::once(self.default_table_name())
+                .chain(self.tables[engine].iter().map(|t| t.name.as_str()));
+            for (id, name) in names.enumerate() {
+                name.hash(state);
+                for location in layout.ancestors(layout.location(TableId(id))) {
+                    if let super::TableLocation::Folder(i) = location {
+                        layout.name(i).hash(state);
+                    }
+                }
+                state.write_u8(0);
+            }
+        }
+    }
+
+    pub(in crate::desktop::workbench) fn matches_search_target(
+        &self,
+        node: NodeKind,
+        name: &str,
+    ) -> bool {
+        if matches!(node, NodeKind::Live(..)) {
+            self.explorer.live.matches_search_target(node, name)
+        } else {
+            self.searchable_catalog()
+                .any(|item| item.node == node && item.name == name)
+        }
+    }
+
     pub(in crate::desktop::workbench) fn searchable_catalog(
         &self,
     ) -> impl Iterator<Item = CatalogItem<'_>> {
@@ -102,10 +142,19 @@ impl WorkspaceProfile {
             ..Branch::default()
         };
         let rows = if self.draft.live {
-            vec![NodeKind::Profile, NodeKind::DatabaseObjects]
+            let mut roots = vec![NodeKind::Profile];
+            if self.explorer.live.has_server {
+                roots.push(NodeKind::ServerObjects);
+            }
+            roots
         } else {
             branch_rows([true; Folder::COUNT], engine, has_scope, &available).collect()
         };
+        let mut connection = format!("{} · {}", self.draft.value(Field::Name), engine.name());
+        if engine == Engine::Sqlite {
+            connection.push_str(" · ");
+            connection.push_str(self.search_database_name());
+        }
         rows.into_iter()
             .flat_map(move |node| {
                 let tables = if node == NodeKind::Object {
@@ -116,36 +165,27 @@ impl WorkspaceProfile {
                 std::iter::once(node).chain((1..=tables).map(|id| NodeKind::DemoTable(TableId(id))))
             })
             .filter_map(move |node| self.catalog_match(node))
-            .chain(self.explorer.live.searchable().map(move |(node, row)| {
-                let connection = format!(
-                    "{} · {} · {}",
-                    self.draft.value(Field::Name),
-                    engine.name(),
-                    self.search_database_name()
-                );
-                CatalogItem {
-                    node,
-                    name: &row.label,
-                    kind: row.kind_label(),
-                    location: super::live::live_search_location(&connection, row),
-                    reference: format!("{}.{}", self.search_database_name(), row.reference),
-                    icon: Some(super::live::live_search_icon(row)),
-                }
-            }))
+            .chain(
+                self.explorer
+                    .live
+                    .searchable()
+                    .map(move |(node, row)| CatalogItem {
+                        node,
+                        name: &row.label,
+                        kind: row.kind_label(),
+                        location: super::live::live_search_location(&connection, engine, row),
+                        reference: row.qualified_reference(engine),
+                        icon: Some(super::live::live_search_icon(row)),
+                    }),
+            )
     }
 
     fn catalog_match(&self, node: NodeKind) -> Option<CatalogItem<'_>> {
         let engine = self.draft.engine;
-        let (mut name, icon) = self.catalog_node_display(node, ExplorerIcon::FolderClosed)?;
+        let (name, icon) = self.catalog_node_display(node, ExplorerIcon::FolderClosed)?;
         let kind = match node {
             NodeKind::Profile => "Connection",
-            NodeKind::DatabaseObjects
-                if !Self::database_is_namespace(engine)
-                    || !self.draft.catalog_scope.includes_default() =>
-            {
-                name = self.search_database_name();
-                "Database"
-            }
+            NodeKind::Database => "Database",
             NodeKind::Namespace if Self::database_is_namespace(engine) => "Database",
             NodeKind::Namespace => "Schema",
             NodeKind::Object => match engine {
@@ -159,19 +199,27 @@ impl WorkspaceProfile {
         };
         let profile = self.draft.value(Field::Name);
         let mut path = vec![profile, engine.name()];
-        for parent in node.ancestors().collect::<Vec<_>>().into_iter().rev() {
-            if parent == NodeKind::Profile
-                || (parent == NodeKind::DatabaseObjects && Self::database_is_namespace(engine))
-            {
-                continue;
-            }
-            if parent == NodeKind::DatabaseObjects {
-                path.push(self.search_database_name());
-            } else if let Some((label, _)) =
-                self.catalog_node_display(parent, ExplorerIcon::FolderClosed)
+        if engine == Engine::Sqlite && node != NodeKind::Profile {
+            path.push(self.search_database_name());
+        }
+        for parent in node.ancestors(engine).collect::<Vec<_>>().into_iter().rev() {
+            if parent != NodeKind::Profile
+                && let Some((label, _)) =
+                    self.catalog_node_display(parent, ExplorerIcon::FolderClosed)
             {
                 path.push(label);
             }
+        }
+        let layout = &self.table_folders[engine as usize];
+        if let Some(id) = super::table_id(node) {
+            let folders = layout
+                .ancestors(layout.location(id))
+                .filter_map(|location| match location {
+                    super::TableLocation::Folder(id) => layout.name(id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            path.extend(folders.into_iter().rev());
         }
         let location = path.join(" · ");
         let reference = if matches!(node, NodeKind::Object | NodeKind::DemoTable(_)) {
@@ -196,8 +244,8 @@ impl WorkspaceProfile {
 }
 
 impl NodeKind {
-    fn ancestors(self) -> impl Iterator<Item = Self> {
-        std::iter::successors(self.parent(), |kind| kind.parent())
+    fn ancestors(self, engine: Engine) -> impl Iterator<Item = Self> {
+        std::iter::successors(self.parent(engine), move |kind| kind.parent(engine))
     }
 }
 
@@ -209,6 +257,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sidebar_view = super::super::SidebarView::Explorer;
         if matches!(node, NodeKind::Live(..)) {
             let profile = &mut self.profiles[index];
             let Some(folder) = profile.explorer.live.expand_to(node) else {
@@ -232,12 +281,17 @@ impl Workbench {
             return;
         }
         let profile = &mut self.profiles[index];
-        for kind in std::iter::once(node).chain(node.ancestors()) {
+        let engine = profile.draft.engine;
+        for kind in std::iter::once(node).chain(node.ancestors(engine)) {
             if let Some(folder) = kind.folder() {
                 profile.explorer.expanded[folder.index()] = true;
             }
         }
         if matches!(node, NodeKind::Object | NodeKind::DemoTable(_)) {
+            // Explorer normally retains row focus when opening a table. Here
+            // the previous editor can disappear, taking its shortcuts with it.
+            // Start on the shell so split and detached tabs can still take focus.
+            self.shell_focus.focus(window, cx);
             self.activate_explorer_node(index, node, window, cx);
             self.scroll_to_explorer_selection();
             return;
@@ -251,9 +305,8 @@ impl Workbench {
         self.select_explorer_node(index, node);
 
         let rows = self.explorer_nodes();
-        let engine = self.profiles[index].draft.engine;
         if let Some(visible) = std::iter::once(node)
-            .chain(node.ancestors())
+            .chain(node.ancestors(engine))
             .map(|kind| NodeId::new(index, kind, engine))
             .find(|target| rows.contains(target))
         {
@@ -268,12 +321,12 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let engine = self.profiles[index].draft.engine;
         let Some(target) = self.explorer.selection.current().filter(|node| {
             node.profile == index
-                && node
-                    .kind
-                    .ancestors()
-                    .any(|kind| kind == NodeKind::DatabaseObjects)
+                && std::iter::once(node.kind)
+                    .chain(node.kind.ancestors(engine))
+                    .any(|kind| matches!(kind, NodeKind::Namespace | NodeKind::DatabaseObjects))
         }) else {
             return;
         };
@@ -282,7 +335,7 @@ impl Workbench {
         }
         if target
             .kind
-            .ancestors()
+            .ancestors(engine)
             .any(|kind| self.profiles[index].explorer.focus[kind.index()].is_focused(window))
         {
             self.focus_explorer_node(target, &self.explorer_nodes(), window, cx);

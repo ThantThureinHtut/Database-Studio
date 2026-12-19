@@ -1,3 +1,4 @@
+pub(crate) mod assistant;
 mod catalog;
 mod chrome;
 mod connection;
@@ -23,10 +24,11 @@ fn set_app_menu(cx: &mut App) {
         Copy, Cut, Paste, Redo, Replace, Search, SelectAll, ShowCompletions, Undo,
     };
     use workbench::{
-        CloseDataTab, NewConnection, NextWorkspaceTab, PreviousWorkspaceTab, QuickOpen,
-        ToggleExplorer,
+        CloseDataTab, NewConnection, NextWorkspaceTab, OpenWorkspaceSettings, PreviousWorkspaceTab,
+        QuickOpen, ToggleExplorer, ToggleQueryFiles,
         query::{
             ExportSqlFile, ImportSqlFile, OpenQueryFile, ReloadQueryFile, RunQuery, SaveQuery,
+            ToggleDatabaseOutput,
         },
     };
 
@@ -52,7 +54,11 @@ fn set_app_menu(cx: &mut App) {
         }
     });
     cx.set_menus([
-        Menu::new("DataStudio").items([MenuItem::action("Quit DataStudio", Quit)]),
+        Menu::new("DataStudio").items([
+            MenuItem::action("Settings…", OpenWorkspaceSettings),
+            MenuItem::separator(),
+            MenuItem::action("Quit DataStudio", Quit),
+        ]),
         Menu::new("File").items([
             MenuItem::action("New Connection", NewConnection),
             MenuItem::action("Quick Open…", QuickOpen),
@@ -78,15 +84,23 @@ fn set_app_menu(cx: &mut App) {
         ]),
         Menu::new("View").items([
             MenuItem::action("Toggle Explorer", ToggleExplorer),
+            MenuItem::action("Reset Explorer Width", workbench::ResetExplorerWidth),
+            MenuItem::action("Toggle Query Files", ToggleQueryFiles),
+            MenuItem::action("Toggle Database Output", ToggleDatabaseOutput),
             MenuItem::action("Toggle Full Screen", ToggleFullScreen),
             MenuItem::separator(),
             MenuItem::action("Next Tab", NextWorkspaceTab),
             MenuItem::action("Previous Tab", PreviousWorkspaceTab),
         ]),
         Menu::new("Query").items([
+            MenuItem::action("SQL Assistant…", workbench::OpenAssistant),
             MenuItem::action("Run", RunQuery),
             MenuItem::action("Show Completions", ShowCompletions),
         ]),
+        Menu::new("Help").items([MenuItem::action(
+            "Documentation",
+            workbench::OpenDocumentation,
+        )]),
     ]);
 }
 
@@ -104,9 +118,15 @@ fn startup_window_bounds(visible: Option<Bounds<Pixels>>) -> WindowBounds {
 
 fn workbench_window_options(cx: &App) -> WindowOptions {
     let visible = cx.primary_display().map(|display| display.visible_bounds());
+    let mut options = component::TitleBar::window_options();
+    if cfg!(target_os = "macos")
+        && let Some(titlebar) = &mut options.titlebar
+    {
+        titlebar.traffic_light_position = Some(point(px(14.), px(13.)));
+    }
     WindowOptions {
         window_bounds: Some(startup_window_bounds(visible)),
-        ..component::TitleBar::window_options()
+        ..options
     }
 }
 
@@ -116,28 +136,68 @@ pub(super) fn initialize_tls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
+fn init_desktop(cx: &mut App) {
+    init(cx);
+    // Some toolkit overlays use fixed transition durations instead of theme tokens.
+    base::set_reduce_motion_preference(base::ReduceMotionPreference::Reduce, cx);
+    toast::init(cx);
+    theme::register_fonts(cx);
+    theme::register_sql_highlights();
+    connection::init(cx);
+    workbench::init(cx);
+    workbench::query::init(cx);
+    tools::init(cx);
+    set_app_menu(cx);
+    theme::Appearance::default().configure_window(cx);
+}
+
+// A dialog has its own GPUI layer. Reuse the workbench underneath until a
+// child notifies, the window refreshes or the bounds change. Outside dialogs
+// keep ordinary rendering for pointer, selection and drag feedback.
+struct WorkbenchSurface(Entity<workbench::Workbench>);
+
+impl Render for WorkbenchSurface {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use component::WindowExt;
+        if window.has_active_dialog(cx) {
+            self.0
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element()
+        } else {
+            self.0.clone().into_any_element()
+        }
+    }
+}
+
+fn open_workbench(
+    options: WindowOptions,
+    cx: &mut App,
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<workbench::Workbench>,
+) -> Result<(AnyWindowHandle, Entity<workbench::Workbench>)> {
+    let (window, surface) = open_window(options, cx, |window, cx| {
+        let view = build(window, cx);
+        cx.new(|_| WorkbenchSurface(view))
+    })?;
+    Ok((window, surface.read(cx).0.clone()))
+}
+
 pub fn launch() {
+    #[cfg(all(feature = "ui-bench", target_os = "macos"))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--bench-ui")) {
+        return workbench::ui_bench::run();
+    }
     initialize_tls_provider();
     application().with_assets(chrome::DesktopAssets).run(|cx| {
-        init(cx);
-        toast::init(cx);
-        theme::register_fonts(cx);
-        connection::init(cx);
-        workbench::init(cx);
-        workbench::query::init(cx);
-        tools::init(cx);
-        set_app_menu(cx);
-        base::set_reduce_motion_preference(base::ReduceMotionPreference::System, cx);
-        theme::Appearance::default().configure_window(cx);
-
         let restore = cx
             .background_executor()
             .spawn(async { workbench::SessionStartup::load() });
+        init_desktop(cx);
         cx.spawn(async move |cx| {
             let session = restore.await;
             cx.update(|cx| {
                 let (window, workbench) =
-                    open_window(workbench_window_options(cx), cx, |window, cx| {
+                    open_workbench(workbench_window_options(cx), cx, |window, cx| {
                         window.set_window_title("DataStudio");
                         let view = cx.new(|cx| workbench::Workbench::new(window, cx, session));
                         view.update(cx, |view, cx| view.schedule_update_checks(window, cx));

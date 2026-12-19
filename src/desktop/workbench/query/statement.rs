@@ -35,6 +35,41 @@ pub(super) fn split(engine: Engine, source: &str) -> Result<Vec<String>, Error> 
     Ok(statements)
 }
 
+/// The generic grammar rejects some engine-specific forms such as DELETE alias FROM.
+/// Mask only complete statements accepted by our dialect parsers. Preserve offsets
+/// and keep errors in adjacent statements visible.
+pub(super) fn mask_supported_dialect(engine: Engine, source: &str) -> Option<String> {
+    use crate::desktop::live_catalog::server_select::mutation;
+    let mut scan = Scan::new(engine, source);
+    let mut masked = None;
+    while let Ok(Some(range)) = scan.next() {
+        let sql = scan.text(range.clone());
+        let dialect_select = engine == Engine::SqlServer
+            && (sql.contains('[')
+                || sql
+                    .split_ascii_whitespace()
+                    .nth(1)
+                    .is_some_and(|word| word.eq_ignore_ascii_case("TOP")))
+            && (crate::desktop::demo::is_demo_select(sql, engine)
+                || crate::desktop::live_catalog::read::is_supported_tsql_read(sql));
+        let dialect_write = mutation::candidate(sql)
+            && mutation::Statement::parse(engine, sql).is_ok_and(|s| s.input.is_some());
+        if dialect_select
+            || dialect_write
+            || engine == Engine::SqlServer
+                && crate::desktop::live_catalog::create_plan::CreatePlan::parse(engine, sql).is_ok()
+        {
+            let bytes = masked.get_or_insert_with(|| source.as_bytes().to_vec());
+            for byte in &mut bytes[range] {
+                if !matches!(*byte, b'\r' | b'\n') {
+                    *byte = b' ';
+                }
+            }
+        }
+    }
+    masked.map(|bytes| String::from_utf8(bytes).expect("masked SQL stays UTF-8"))
+}
+
 struct Scan {
     engine: Engine,
     text: Vec<u8>,
@@ -52,6 +87,21 @@ pub(super) fn completion_tokens(
     engine: Engine,
     source: &str,
     caret: usize,
+) -> Option<Vec<CompletionToken<'_>>> {
+    scan_tokens(engine, source, caret, false)
+}
+
+/// Keep tokens at every depth for the preview grammar, including nested TOP.
+/// Use the same quote and comment boundaries as the editor.
+pub(super) fn preview_tokens(engine: Engine, source: &str) -> Option<Vec<CompletionToken<'_>>> {
+    scan_tokens(engine, source, source.len(), true)
+}
+
+fn scan_tokens(
+    engine: Engine,
+    source: &str,
+    caret: usize,
+    nested: bool,
 ) -> Option<Vec<CompletionToken<'_>>> {
     const MAX_TOKENS: usize = 512;
     let mut scan = Scan::new(engine, source);
@@ -107,7 +157,7 @@ pub(super) fn completion_tokens(
         if byte == b')' {
             parentheses = parentheses.checked_sub(1)?;
         }
-        if parentheses == 0 {
+        if nested || parentheses == 0 {
             if tokens.len() == MAX_TOKENS {
                 overflow = true;
             } else {

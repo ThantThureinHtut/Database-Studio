@@ -1,15 +1,22 @@
 mod caret;
+mod create;
+mod diagnostics;
 mod file;
+mod highlighting;
 mod history;
+mod mutation;
 mod output;
+mod preview;
 mod statement;
+pub(super) use diagnostics::{NextProblem, PreviousProblem};
 pub(super) use file::{
     DiskQuery, LoadedQuery, QueryPath, QueryPathStamp, QueryReadError, TrashIdentity, TrashedQuery,
     check_extension, read_query_file, reveal_in_finder, write_connection_file, write_private_file,
 };
 pub(in crate::desktop) use file::{ExportSqlFile, ImportSqlFile, OpenQueryFile, ReloadQueryFile};
 pub(super) use history::QueryHistory;
-pub(super) use output::ToggleDatabaseOutput;
+pub(in crate::desktop) use output::ToggleDatabaseOutput;
+pub(super) use output::ToggleOutputWrap;
 
 use super::results::{Owner, ResultsView};
 use super::{Action, Engine, QueryId, Tab, Workbench, WorkspaceProfile, pane, toolbar};
@@ -27,7 +34,6 @@ use gpui_kit::base::async_util::{Receiver, unbounded};
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Sizable,
     button::ButtonVariants,
-    highlighter::SyntaxHighlighter,
     input::{EditorState, InputEvent, Rope, ShowCompletions, TabSize, Undo},
 };
 use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
@@ -40,13 +46,17 @@ use std::{
 
 mod assist;
 
-pub(in crate::desktop::workbench) type CompletionColumns =
-    BTreeMap<String, BTreeMap<String, Vec<String>>>;
+#[derive(Default)]
+pub(in crate::desktop::workbench) struct CompletionColumns {
+    pub names: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    pub joins: Vec<(String, String, String, String, String)>,
+}
 
-actions!(datastudio_query, [RunQuery, SaveQuery]);
+actions!(datastudio_query, [RunQuery, PreviewQuery, SaveQuery]);
 
 pub(in crate::desktop) fn init(cx: &mut App) {
     output::init(cx);
+    diagnostics::init(cx);
     let run = if cfg!(target_os = "macos") {
         "cmd-enter"
     } else {
@@ -59,6 +69,15 @@ pub(in crate::desktop) fn init(cx: &mut App) {
     };
     cx.bind_keys([
         KeyBinding::new(run, RunQuery, Some("DataStudioQuery")),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-shift-e"
+            } else {
+                "ctrl-shift-e"
+            },
+            PreviewQuery,
+            Some("DataStudioQuery"),
+        ),
         KeyBinding::new(
             if cfg!(target_os = "macos") {
                 "cmd-shift-s"
@@ -84,7 +103,6 @@ pub(in crate::desktop) fn init(cx: &mut App) {
 }
 
 const MAX_FILE_BYTES: usize = 1024 * 1024;
-const DEMO_LATENCY: Duration = Duration::from_millis(1700);
 const QUERY_INDENT: usize = 4;
 const MAX_SYNTAX_BYTES: usize = 32 * 1024;
 
@@ -214,24 +232,47 @@ impl WorkspaceProfile {
 pub(super) struct FileStatus {
     dirty: bool,
     error: bool,
+    warning: bool,
+    problems: usize,
     missing: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum FileIndicator {
+    Error,
+    Warning,
+    Unsaved,
+}
+
 impl FileStatus {
+    fn indicator(self) -> Option<FileIndicator> {
+        if self.error {
+            Some(FileIndicator::Error)
+        } else if self.warning || self.missing {
+            Some(FileIndicator::Warning)
+        } else if self.dirty {
+            Some(FileIndicator::Unsaved)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn with_missing(mut self, missing: bool) -> Self {
         self.missing = missing;
         self
     }
 
     pub(super) fn style_filename<T: Styled>(self, mut label: T, cx: &App) -> T {
-        if self.missing {
-            let ink = cx.theme().muted_foreground;
+        let color = self.color(cx);
+        if self.missing || color.is_some() {
             let style = label.text_style();
-            style.color = Some(ink);
-            style.strikethrough = Some(StrikethroughStyle {
-                thickness: px(1.),
-                color: Some(ink),
-            });
+            style.color = color;
+            if self.missing {
+                style.strikethrough = Some(StrikethroughStyle {
+                    thickness: px(1.),
+                    color,
+                });
+            }
         }
         label
     }
@@ -246,23 +287,45 @@ impl FileStatus {
         if self.error {
             name.push_str(", query error");
         }
+        if self.warning {
+            name.push_str(", query warning");
+        }
         name
     }
 
-    pub(super) fn dots(self, cx: &App) -> impl Iterator<Item = Div> {
+    fn color(self, cx: &App) -> Option<Hsla> {
         let theme = cx.theme();
-        let (_, error, _) = query_action_inks(theme.mode);
-        [
-            self.dirty.then_some(theme.primary),
-            self.error.then_some(error),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|color| div().size(px(6.)).flex_shrink_0().rounded_full().bg(color))
+        Some(match self.indicator()? {
+            FileIndicator::Error => theme.danger,
+            FileIndicator::Warning => theme.warning,
+            FileIndicator::Unsaved => theme.success,
+        })
+    }
+
+    pub(super) fn problem_badge(self, cx: &App) -> Option<Div> {
+        if self.problems == 0 {
+            return None;
+        }
+        Some(
+            div()
+                .flex_shrink_0()
+                .text_size(px(12.))
+                .text_color(self.color(cx)?)
+                .child(self.problems.to_string()),
+        )
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Destination {
+    pub database: String,
+    pub schema: String,
+    pub session: u64,
+}
+
 pub(super) struct QueryDraft {
+    pub(super) destination: Option<Destination>,
+    pub(super) destination_revision: u64,
     pub(super) editor: Entity<EditorState>,
     pub(super) tab_focus: FocusHandle,
     _edits: Subscription,
@@ -276,7 +339,7 @@ pub(super) struct QueryDraft {
     output_wrap: bool,
     output_scroll: ScrollHandle,
     error_dismissed: bool,
-    syntax_error: bool,
+    problem: Option<diagnostics::Severity>,
     syntax_check: Option<Task<()>>,
     output_focus: FocusHandle,
     save_status_focus: FocusHandle,
@@ -299,6 +362,7 @@ enum Run {
     Results {
         items: Vec<Entity<ResultsView>>,
         active: usize,
+        log: output::OutputLog,
     },
 }
 
@@ -378,6 +442,14 @@ impl Save {
 }
 
 impl QueryDraft {
+    pub(super) fn has_output(&self) -> bool {
+        !matches!(self.run, Run::Idle)
+    }
+
+    pub(super) fn output_is_visible(&self) -> bool {
+        !self.output_hidden && self.has_output()
+    }
+
     pub(super) fn cancel(&mut self) {
         let was_running = matches!(self.run, Run::Running { .. });
         self.run.cancel();
@@ -425,7 +497,14 @@ impl QueryDraft {
     pub(super) fn file_status(&self, engine: Engine, cx: &App) -> FileStatus {
         FileStatus {
             dirty: self.dirty(engine, cx),
-            error: self.syntax_error || matches!(self.run, Run::Denied(_)),
+            error: self.problem == Some(diagnostics::Severity::Error)
+                || matches!(self.run, Run::Denied(_)),
+            warning: self.problem == Some(diagnostics::Severity::Warning),
+            problems: self
+                .editor
+                .read(cx)
+                .diagnostics()
+                .map_or(0, |set| set.len()),
             missing: false,
         }
     }
@@ -511,8 +590,6 @@ impl Workbench {
     ) -> QueryDraft {
         let mut draft = Self::build_query(index, key, text, window, cx);
         draft.file.bind_disk(disk);
-        let text = draft.editor.read(cx).text().clone();
-        draft.syntax_check = schedule_syntax_check(index, key, draft.edit_stamp(), &text, cx);
         draft
     }
 
@@ -526,6 +603,7 @@ impl Workbench {
         let engine = key.engine();
         let (_, language, _) = engine.editor();
         let owner = cx.entity().downgrade();
+        let blank_sql = language == "sql" && text.is_empty();
         let editor = cx.new(|cx| {
             let mut editor = EditorState::new(window, cx)
                 .language(language)
@@ -535,7 +613,11 @@ impl Workbench {
                     hard_tabs: false,
                 })
                 .default_value(text);
-            assist::configure(engine, index, owner, &mut editor, cx);
+            if blank_sql {
+                highlighting::install(&mut editor);
+            }
+            diagnostics::decorate_editor(&mut editor, cx);
+            assist::configure(key, index, owner, &mut editor, cx);
             editor
         });
         let edits = cx.subscribe(&editor, move |view, editor, event: &InputEvent, cx| {
@@ -552,7 +634,15 @@ impl Workbench {
                 }
                 query.error_dismissed = true;
                 query.file.edited();
-                query.syntax_error = false;
+                query.problem = None;
+                editor.update(cx, |editor, cx| {
+                    editor.clear_diagnostic_popover(cx);
+                    if editor.text().len() == 0
+                        && let Some(diagnostics) = editor.diagnostics_mut()
+                    {
+                        diagnostics.clear();
+                    }
+                });
                 let text = editor.read(cx).text();
                 query.syntax_check =
                     schedule_syntax_check(index, key, query.edit_stamp(), text, cx);
@@ -571,7 +661,17 @@ impl Workbench {
                 cx.notify();
             }
         });
+        let file = file::QueryFile::default();
+        let syntax_check = schedule_syntax_check(
+            index,
+            key,
+            (editor.entity_id(), file.revision()),
+            editor.read(cx).text(),
+            cx,
+        );
         QueryDraft {
+            destination: None,
+            destination_revision: 0,
             editor,
             tab_focus: cx.focus_handle(),
             _edits: edits,
@@ -585,13 +685,13 @@ impl Workbench {
             output_wrap: true,
             output_scroll: ScrollHandle::new(),
             error_dismissed: false,
-            syntax_error: false,
-            syntax_check: None,
+            problem: None,
+            syntax_check,
             output_focus: cx.focus_handle(),
             save_status_focus: cx.focus_handle(),
             next_run: 0,
             save: Save::Idle,
-            file: file::QueryFile::default(),
+            file,
         }
     }
 
@@ -626,6 +726,8 @@ impl Workbench {
             return;
         }
         let stamp = draft.edit_stamp();
+        let revision = draft.destination_revision;
+        let generation = profile.assistant_generation();
         let plan = match crate::desktop::live_catalog::create_plan::CreatePlan::parse(
             profile.draft.engine,
             &selection.to_string(),
@@ -639,16 +741,16 @@ impl Workbench {
         let view = cx.weak_entity();
         window.defer(cx, move |window, cx| {
             let _ = view.update(cx, |view, cx| {
-                if view
-                    .query_document(source)
-                    .is_none_or(|draft| draft.edit_stamp() != stamp)
+                if view.query_document(source).is_none_or(|draft| {
+                    draft.edit_stamp() != stamp || draft.destination_revision != revision
+                }) || view.profiles[source.profile].assistant_generation() != generation
                 {
                     return;
                 }
                 if let Err(message) = view.review_live_creation(
                     source.profile,
                     plan,
-                    super::explorer::CreationSource::Query(source, stamp),
+                    super::explorer::CreationSource::Query(source, stamp, revision),
                     window,
                     cx,
                 ) {
@@ -659,13 +761,53 @@ impl Workbench {
     }
 
     fn run_query(&mut self, source: QuerySource, window: &mut Window, cx: &mut Context<Self>) {
+        let output_hidden = self.output_hidden_on_run(source);
         let profile = &self.profiles[source.profile];
-        if self
-            .query_document(source)
-            .and_then(QueryDraft::file_path)
-            .is_some_and(|path| self.query_file_locked(path))
+        let engine = profile.draft.engine;
+        let Some(draft) = self.query_document(source) else {
+            return;
+        };
+        if source.key.engine() != engine
+            || draft.waiting_for_linked_file()
+            || draft.running()
+            || draft.save_busy()
+            || draft
+                .file_path()
+                .is_some_and(|path| self.query_file_locked(path))
         {
             return;
+        }
+        if crate::desktop::demo::relational(engine) {
+            let editor = draft.editor.read(cx);
+            let selection = editor.selected_range();
+            if selection.is_empty() {
+                window.show_toast(ToastMessage::info("Select SQL to run."), cx);
+                return;
+            }
+            // The live and demo paths already reject oversized selections.
+            if selection.len() <= policy::MAX_QUERY_BYTES
+                && let Err(error) = diagnostics::check_before_run(
+                    engine,
+                    editor.text(),
+                    selection,
+                    editor.diagnostics(),
+                )
+            {
+                window.show_toast(ToastMessage::error(error.message()), cx);
+                return;
+            }
+        }
+        if !profile.draft.live && crate::desktop::demo::relational(engine) {
+            let selection = draft.editor.read(cx).selected_text();
+            if selection.len() <= policy::MAX_QUERY_BYTES {
+                let sql = selection.to_string();
+                if starts_with_create(engine, &sql) {
+                    if let Err(message) = self.review_demo_table(source, &sql, window, cx) {
+                        window.show_toast(ToastMessage::error(message), cx);
+                    }
+                    return;
+                }
+            }
         }
         if profile.draft.live {
             if crate::desktop::demo::relational(profile.draft.engine) {
@@ -677,16 +819,6 @@ impl Workbench {
         let Some(draft) = profile.query_for(source.key) else {
             return;
         };
-        if profile.draft.live
-            || profile.draft.engine != source.key.engine()
-            || draft.waiting_for_linked_file()
-            || draft.running()
-            || matches!(draft.save, Save::Saving { .. })
-            || draft.file.busy()
-        {
-            return;
-        }
-        let engine = profile.draft.engine;
         let sql = crate::desktop::demo::relational(engine);
         let editor = draft.editor.read(cx);
         let statements = if sql {
@@ -734,16 +866,14 @@ impl Workbench {
         let editor = draft.editor.entity_id();
         draft.run_started = Some(started);
         draft.run_elapsed = None;
-        draft.output_hidden = false;
+        draft.output_hidden = output_hidden;
         draft.error_dismissed = false;
         draft.output_scroll.set_offset(point(px(0.), px(0.)));
         match plan {
             Ok((plans, statements)) => {
                 draft.next_run += 1;
                 let ticket = draft.next_run;
-                let timer = cx.background_executor().timer(DEMO_LATENCY);
                 let task = cx.background_spawn(async move {
-                    timer.await;
                     plans.into_iter().map(policy::ReadPlan::run).collect()
                 });
                 draft.run = Run::Running {
@@ -762,7 +892,7 @@ impl Workbench {
                 draft.finish_timing();
             }
         }
-        self.output_source = Some(source);
+        self.select_output_for_run(source);
         cx.notify();
     }
 
@@ -794,6 +924,10 @@ impl Workbench {
             return;
         }
         let sql = selected.to_string();
+        if crate::desktop::live_catalog::server_select::mutation::candidate(&sql) {
+            self.review_sql_change(source, sql, true, window, cx);
+            return;
+        }
         if profile.draft.allows_live_creation() && starts_with_create(engine, &sql) {
             self.review_selected_create(source, window, cx);
             return;
@@ -802,11 +936,19 @@ impl Workbench {
         let Some(session) = profile.live_read_session() else {
             return;
         };
-        let job = ReadJob::query(profile.draft.clone(), session, sql);
+        let Ok(target) = profile.query_target(source.key) else {
+            window.show_toast(
+                ToastMessage::warning("Choose an available database and schema for this tab."),
+                cx,
+            );
+            return;
+        };
+        let job = ReadJob::query(target, session, sql);
+        let output_hidden = self.output_hidden_on_run(source);
         let draft = self.query_document_mut(source).expect("Opened query");
         draft.run_started = Some(Instant::now());
         draft.run_elapsed = None;
-        draft.output_hidden = false;
+        draft.output_hidden = output_hidden;
         draft.error_dismissed = false;
         draft.output_scroll.set_offset(point(px(0.), px(0.)));
         match job {
@@ -830,9 +972,16 @@ impl Workbench {
                                     let workbench = cx.entity().downgrade();
                                     Run::Results {
                                         items: vec![cx.new(|cx| {
-                                            ResultsView::live(result, engine, workbench, cx)
+                                            ResultsView::live(
+                                                result,
+                                                engine,
+                                                workbench,
+                                                view.preferences.grid,
+                                                cx,
+                                            )
                                         })],
                                         active: 0,
+                                        log: output::OutputLog::new(&[]),
                                     }
                                 }
                                 Err(issue) => {
@@ -855,7 +1004,7 @@ impl Workbench {
                 draft.finish_timing();
             }
         }
-        self.output_source = Some(source);
+        self.select_output_for_run(source);
         cx.notify();
     }
 
@@ -878,7 +1027,15 @@ impl Workbench {
         let items = results
             .into_iter()
             .map(|result| {
-                cx.new(|cx| ResultsView::new(result, Owner::Query, workbench.clone(), cx))
+                cx.new(|cx| {
+                    ResultsView::new(
+                        result,
+                        Owner::Query,
+                        workbench.clone(),
+                        self.preferences.grid,
+                        cx,
+                    )
+                })
             })
             .collect();
         let draft = self.query_document_mut(source).expect("Running query");
@@ -886,7 +1043,16 @@ impl Workbench {
             return;
         };
         let statements = std::mem::take(statements);
-        draft.run = Run::Results { items, active: 0 };
+        let log = if crate::desktop::demo::relational(source.key.engine()) {
+            output::OutputLog::new(&statements)
+        } else {
+            output::OutputLog::new(&[])
+        };
+        draft.run = Run::Results {
+            items,
+            active: 0,
+            log,
+        };
         draft.finish_timing();
         self.profiles[source.profile]
             .query_history
@@ -1068,10 +1234,18 @@ impl Workbench {
         let opening = draft.file.busy() || path_locked;
         let waiting_for_file = draft.waiting_for_linked_file();
         let live_relational = profile.draft.live && sql;
+        let editor = draft.editor.read(cx);
+        let selection = editor.selected_range();
+        let syntax_blocked = sql
+            && editor
+                .diagnostics()
+                .and_then(|set| diagnostics::selected_error(set, selection.clone()))
+                .is_some();
         let can_run =
             (!profile.draft.live || profile.can_read_live() || self.can_create_live(index))
                 && !(running || saving || opening || waiting_for_file)
-                && (!sql || !draft.editor.read(cx).selected_range().is_empty());
+                && (!sql || !selection.is_empty())
+                && !syntax_blocked;
         let (run_ink, stop_ink, disabled_ink) = query_action_inks(cx.theme().mode);
         let run_icon = Icon::default().path(QUERY_RUN_ICON).text_color(if can_run {
             run_ink
@@ -1090,6 +1264,8 @@ impl Workbench {
                     "Connect to run SQL"
                 } else if live_relational && draft.editor.read(cx).selected_range().is_empty() {
                     "Select SQL to run"
+                } else if live_relational && profile.draft.allows_sql_changes() {
+                    "Review SQL changes"
                 } else if live_relational && profile.draft.allows_live_creation() {
                     "Select a read-only query or reviewed CREATE"
                 } else if live_relational {
@@ -1128,7 +1304,7 @@ impl Workbench {
                     view.save_query(source, window, cx);
                 }))
                 .when(sql, |pane| {
-                    pane.on_action(cx.listener(move |view, _: &ExportSqlFile, window, cx| {
+                    pane.on_action(cx.listener(move |view, _: &PreviewQuery, window,cx| view.preview_query(source,window,cx))).on_action(cx.listener(move |view, _: &ExportSqlFile, window, cx| {
                         view.export_sql_file(source, window, cx);
                     }))
                 })
@@ -1141,28 +1317,38 @@ impl Workbench {
                         .py_0()
                         .gap_1()
                         .child(
-                            icon_button("run-query", run_icon, "Run")
-                                .with_size(px(26.))
-                                .when(can_run, |button| {
-                                    hover_hint(
-                                        button,
-                                        if live_relational {
-                                            "Run the highlighted SQL"
-                                        } else if profile.draft.live {
-                                            "Review one selected CREATE"
-                                        } else if sql {
-                                            "Run the highlighted SQL"
-                                        } else {
-                                            "Run selected text or the whole demo query"
-                                        },
-                                        Some((&RunQuery, "DataStudioQuery")),
-                                    )
-                                })
-                                .track_focus(&self.results_focus)
-                                .disabled(!can_run)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.run_query(source, window, cx)
-                                })),
+                            icon_button(
+                                "run-query",
+                                run_icon,
+                                if syntax_blocked {
+                                    "Run unavailable. Fix the highlighted SQL error."
+                                } else {
+                                    "Run"
+                                },
+                            )
+                            .with_size(px(26.))
+                            .when(can_run || syntax_blocked, |button| {
+                                hover_hint(
+                                    button,
+                                    if syntax_blocked {
+                                        "Fix the highlighted SQL error before running"
+                                    } else if live_relational {
+                                        "Run the highlighted SQL"
+                                    } else if profile.draft.live {
+                                        "Review one selected CREATE"
+                                    } else if sql {
+                                        "Run the highlighted SQL"
+                                    } else {
+                                        "Run selected text or the whole demo query"
+                                    },
+                                    Some((&RunQuery, "DataStudioQuery")),
+                                )
+                            })
+                            .track_focus(&self.results_focus)
+                            .disabled(!can_run)
+                            .on_click(cx.listener(
+                                move |view, _, window, cx| view.run_query(source, window, cx),
+                            )),
                         )
                         .child(
                             icon_button("cancel-query", stop_icon, "Stop")
@@ -1178,6 +1364,13 @@ impl Workbench {
                                 })),
                         )
                         .child(div().h(px(16.)).w(px(1.)).mx_1().bg(cx.theme().border))
+                        .when(sql,|toolbar|toolbar.child(
+                            hover_hint(crate::desktop::chrome::command("preview-sql",IconName::ScanEye,"Preview SQL").ghost().h(px(26.)),
+                            "Explain the selection or the whole editor without running it",Some((&PreviewQuery,"DataStudioQuery")))
+                            .disabled(waiting_for_file || draft.file.busy()).on_click(cx.listener(move |v,_,w,cx|v.preview_query(source,w,cx))))
+                            .child(hover_hint(icon_button("query-diagram",IconName::Link2,"ER diagram"),"Open the relationship diagram",None)
+                                .size(px(26.)).on_click(cx.listener(move|v,_,w,cx|v.open_tool_for_query(index,Action::Relationships,Some(source.key),w,cx)))))
+                        .when(sql && !profile.draft.live,|bar|bar.child(preview::examples_button(source,cx)))
                         .child(file::open_button(
                             index,
                             sql,
@@ -1186,7 +1379,6 @@ impl Workbench {
                         ))
                         .child(
                             icon_button("save-query", IconName::Save, "Save query file")
-                                .primary()
                                 .size(px(26.))
                                 .disabled(running || saving || opening || waiting_for_file)
                                 .when(!(running || saving), |button| {
@@ -1258,13 +1450,18 @@ impl Workbench {
                             )
                         })
                         .child(div().flex_1())
-                        .child(
+                        .when_else(live_relational && crate::desktop::live_catalog::location::network_sql(engine) && profile.can_read_live(),
+                        |bar|bar.child(crate::desktop::chrome::command("query-destination",IconName::Database,profile.destination_label(source.key))
+                            .ghost().h(px(26.)).max_w(px(330.)).min_w_0().disabled(running||self.live_creation_pending(Some(index)))
+                            .child(Icon::new(IconName::ChevronDown).size(px(12.)))
+                            .on_click(cx.listener(move|v,_,w,cx|v.choose_destination(source,w,cx)))),
+                        |bar|bar.child(
                             scope_label
                                 .max_w(px(180.))
                                 .min_w_0()
                                 .text_size(px(12.))
                                 .text_color(cx.theme().muted_foreground),
-                        ),
+                        )),
                 )
                 .child(
                     div()
@@ -1288,6 +1485,13 @@ impl Workbench {
                                     &draft.editor,
                                     in_split,
                                     path_locked,
+                                    if sql {
+                                        self.preferences.editor
+                                    } else {
+                                        Default::default()
+                                    },
+                                    self.preferences.appearance,
+                                    self.preferences.sql_theme.filter(|_| sql),
                                 ))
                             },
                         ),
@@ -1325,6 +1529,10 @@ fn starts_with_create(engine: Engine, source: &str) -> bool {
     })
 }
 
+fn needs_syntax_check(engine: Engine, text: &Rope) -> bool {
+    engine != Engine::Redis && (1..=MAX_SYNTAX_BYTES).contains(&text.len())
+}
+
 fn schedule_syntax_check(
     index: usize,
     key: QueryKey,
@@ -1333,7 +1541,7 @@ fn schedule_syntax_check(
     cx: &Context<Workbench>,
 ) -> Option<Task<()>> {
     let engine = key.engine();
-    if engine == Engine::Redis || text.len() > MAX_SYNTAX_BYTES {
+    if !needs_syntax_check(engine, text) {
         return None;
     }
     let text = text.clone();
@@ -1341,47 +1549,39 @@ fn schedule_syntax_check(
         cx.background_executor()
             .timer(Duration::from_millis(250))
             .await;
-        let error = cx
+        let problems = cx
             .background_executor()
-            .spawn(async move { syntax_error(engine, &text) })
+            .spawn(async move { diagnostics::check(engine, &text) })
             .await;
         let _ = view.update(cx, |view, cx| {
-            if let Some(query) = view.profiles[index]
-                .query_for_mut(key)
+            if let Some(query) = view
+                .profiles
+                .get_mut(index)
+                .and_then(|profile| profile.query_for_mut(key))
                 .filter(|query| query.edit_stamp() == stamp)
             {
-                query.syntax_error = error;
+                if problems.is_empty()
+                    && query.problem.is_none()
+                    && query
+                        .editor
+                        .read(cx)
+                        .diagnostics()
+                        .is_none_or(|set| set.is_empty())
+                {
+                    return;
+                }
+                query.problem = problems.iter().map(|problem| problem.severity).max();
+                query.editor.update(cx, |editor, cx| {
+                    if let Some(diagnostics) = editor.diagnostics_mut() {
+                        diagnostics.clear();
+                        diagnostics.extend(problems.into_iter().map(|problem| problem.diagnostic));
+                    }
+                    cx.notify();
+                });
                 cx.notify();
             }
         });
     }))
-}
-
-fn syntax_error(engine: Engine, text: &Rope) -> bool {
-    if engine == Engine::Redis || text.len() > MAX_SYNTAX_BYTES || text == engine.editor().2 {
-        return false;
-    }
-    let mut grammar = SyntaxHighlighter::new(engine.editor().1);
-    let grammar_error = grammar.update(None, text, Some(Duration::from_millis(20)))
-        && grammar
-            .tree()
-            .is_some_and(|tree| tree.root_node().has_error());
-    if !grammar_error || engine != Engine::SqlServer {
-        return grammar_error;
-    }
-    let sql = text.to_string();
-    if crate::desktop::demo::is_demo_select(&sql, engine) {
-        return false;
-    }
-
-    // The highlighter's grammar can reject valid T-SQL declarations. Validate
-    // each supported CREATE independently for the file's syntax indicator.
-    !statement::split(engine, &sql).is_ok_and(|statements| {
-        !statements.is_empty()
-            && statements.iter().all(|sql| {
-                crate::desktop::live_catalog::create_plan::CreatePlan::parse(engine, sql).is_ok()
-            })
-    })
 }
 
 fn save_error(error: io::Error) -> &'static str {
@@ -1398,12 +1598,21 @@ fn save_error(error: io::Error) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        Engine, FileStatus, Rope, Run, RunError, file::DiskQuery, policy, prepare_plans,
-        selected_sql_statements, starts_with_create, syntax_error,
+        Engine, FileIndicator, FileStatus, Rope, Run, RunError, file::DiskQuery, policy,
+        prepare_plans, selected_sql_statements, starts_with_create,
     };
     use crate::desktop::profile::{Environment, ProfileDraft};
     use gpui_kit::Task;
     use std::{fs, io, time::SystemTime};
+
+    #[test]
+    fn blank_console_skips_background_parse_until_the_first_edit() {
+        let check = super::needs_syntax_check;
+        assert!(!check(Engine::SqlServer, &Rope::from("")));
+        assert!(check(Engine::SqlServer, &Rope::from("S")));
+        assert!(check(Engine::Mongo, &Rope::from("{")));
+        assert!(!check(Engine::Redis, &Rope::from("GET key")));
+    }
 
     #[test]
     fn sqlite_create_routes_only_a_leading_create_after_comments() {
@@ -1468,6 +1677,25 @@ mod tests {
     }
 
     #[test]
+    fn a_valid_delete_is_still_rejected_by_the_run_policy() {
+        let profile = ProfileDraft::default();
+        let text = Rope::from("SELECT id FROM customers; DELETE FROM customers;");
+        let selection = 0..text.len();
+        assert!(
+            super::diagnostics::check_before_run(profile.engine, &text, selection.clone(), None)
+                .is_ok()
+        );
+        let statements = selected_sql_statements(profile.engine, &text, selection).unwrap();
+        assert!(matches!(
+            prepare_plans(&statements, |sql| policy::plan(&profile, sql)),
+            Err(RunError::Policy {
+                statement: Some(2),
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn run_selection_accepts_only_the_active_utf8_slice() {
         use super::statement::Error;
 
@@ -1528,42 +1756,19 @@ mod tests {
     }
 
     #[test]
-    fn query_status_detects_syntax_without_running_the_query() {
-        for engine in [
-            Engine::Postgres,
-            Engine::SqlServer,
-            Engine::Mysql,
-            Engine::Sqlite,
-        ] {
-            assert!(syntax_error(
-                engine,
-                &Rope::from("SELECT ( FROM customers;")
-            ));
-            assert!(!syntax_error(
-                engine,
-                &Rope::from("SELECT name FROM customers;")
-            ));
-        }
-        assert!(!syntax_error(
-            Engine::SqlServer,
-            &Rope::from("SELECT TOP (3) [email] FROM [customers];")
-        ));
-        assert!(syntax_error(Engine::Mongo, &Rope::from(r#"{"limit": }"#)));
-        assert!(!syntax_error(Engine::Mongo, &Rope::from(r#"{"limit": 1}"#)));
-        assert!(!syntax_error(
-            Engine::Redis,
-            &Rope::from("GET demo:greeting")
-        ));
-    }
-
-    #[test]
-    fn sql_server_reviewable_create_file_has_no_false_syntax_error() {
-        let table = "CREATE TABLE [dbo].[kiri_ui_orders] (\n    [id] INT NOT NULL PRIMARY KEY,\n    [customer_name] NVARCHAR(80) NULL\n);";
-        let view = "CREATE VIEW [dbo].[kiri_ui_order_summary] AS\nSELECT [id], [customer_name] FROM [dbo].[kiri_ui_orders];";
-        let file = Rope::from(format!("{table}\n\n{view}\n").as_str());
-        assert!(!syntax_error(Engine::SqlServer, &file));
-        let broken = Rope::from(format!("{table}\n\n{view}\nSELECT ( FROM orders;").as_str());
-        assert!(syntax_error(Engine::SqlServer, &broken));
+    fn query_status_shows_only_the_highest_priority() {
+        let mut status = FileStatus::default();
+        assert_eq!(status.indicator(), None);
+        status.dirty = true;
+        assert_eq!(status.indicator(), Some(FileIndicator::Unsaved));
+        assert_eq!(
+            status.with_missing(true).indicator(),
+            Some(FileIndicator::Warning)
+        );
+        status.warning = true;
+        assert_eq!(status.indicator(), Some(FileIndicator::Warning));
+        status.error = true;
+        assert_eq!(status.indicator(), Some(FileIndicator::Error));
     }
 
     #[test]
@@ -1578,6 +1783,8 @@ mod tests {
                 FileStatus {
                     dirty,
                     error,
+                    warning: false,
+                    problems: 0,
                     missing: false
                 }
                 .label("query.sql".into()),

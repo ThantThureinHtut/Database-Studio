@@ -189,9 +189,9 @@ impl Pending {
                         return None;
                     }
                     view.show_quit_item(index, Tab::Tool, window, cx);
-                    Some(view.profiles[index].tab_title(Tab::Tool))
+                    Some((view.profiles[index].tab_title(Tab::Tool), view.preferences))
                 });
-                let Ok(Some(label)) = confirm else {
+                let Ok(Some((label, preferences))) = confirm else {
                     return false;
                 };
                 let confirm = cx.update(|window, cx| {
@@ -203,8 +203,8 @@ impl Pending {
                     Some(review_plan(
                         "Review table changes",
                         label,
-                        Some(plan),
-                        ReviewButton::Primary("Apply Changes"),
+                        Some(preferences.sql_preview(plan, cx)),
+                        ReviewButton::Primary("Apply"),
                         window,
                         cx,
                     ))

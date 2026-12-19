@@ -1,36 +1,110 @@
+pub(super) mod actions;
+mod clauses;
 mod export;
+mod filter;
 mod find;
+mod paging;
 mod sort;
+mod viewport;
+pub(super) use paging::Dock;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct GridDefaults {
+    pub limit: bool,
+    pub page_size: u16,
+    pub history: u16,
+    pub dock: Dock,
+    pub stripes: bool,
+    pub show_types: bool,
+    pub color_values: bool,
+    pub custom_font: bool,
+    pub font_size: u16,
+    pub line_height: u16,
+}
+impl Default for GridDefaults {
+    fn default() -> Self {
+        Self {
+            limit: true,
+            page_size: PAGE_ROWS as u16,
+            history: 12,
+            dock: Dock::Center,
+            stripes: false,
+            show_types: false,
+            color_values: false,
+            custom_font: false,
+            font_size: 13,
+            line_height: 18,
+        }
+    }
+}
+impl GridDefaults {
+    pub fn size(self) -> usize {
+        if self.limit {
+            self.page_size.clamp(1, 1000) as usize
+        } else {
+            1000
+        }
+    }
+    fn font(self) -> Pixels {
+        if self.custom_font {
+            px(self.font_size.clamp(10, 22) as f32)
+        } else {
+            GRID_TEXT_SIZE
+        }
+    }
+    fn leading(self) -> Pixels {
+        if self.custom_font {
+            px(self.line_height.clamp(12, 36) as f32).max(self.font() + px(2.))
+        } else {
+            GRID_LINE_HEIGHT
+        }
+    }
+    fn row_height(self) -> Pixels {
+        GRID_ROW.max(self.leading() + px(9.))
+    }
+}
+
+use viewport::{ColumnWindow, DisplayRow, display_cache};
+mod panel;
+use crate::desktop::chrome::grid::{Glyph, GridButton};
+use panel::Panel;
 
 use super::{Action, TableRef, Workbench, pane, table_controls};
-use crate::desktop::chrome::{command, hover_hint, icon_button};
+use crate::desktop::chrome::{ExplorerIcon, command, hover_hint, icon_button};
 use crate::desktop::demo::query::{Cell, Column, Layout, PAGE_ROWS, Page, Results};
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, Sizable, WindowExt,
-    input::{Input, InputEvent, InputState, Redo, Search, SelectAll, Undo},
+    ActiveTheme, Disableable, Sizable, WindowExt,
+    input::{Copy, Input, InputEvent, InputState, Paste, Redo, Search, SelectAll, Undo},
     label::Label,
     menu::{ContextMenuExt, PopupMenuItem},
 };
 use gpui_kit::*;
 use gpui_kit::{assets::IconName, prelude::FluentBuilder};
-use std::{cell::OnceCell, fmt::Write, ops::Range, sync::Arc};
+use std::{fmt::Write, ops::Range, sync::Arc};
 
 use crate::desktop::demo::{
     relational,
     rows::{Issue, Kind, Record, Rows, VALUE_BYTES},
 };
 
-const GRID_ROW: Pixels = px(26.);
+const GRID_ROW: Pixels = px(27.);
 const GRID_TEXT_SIZE: Pixels = px(13.);
 const GRID_LINE_HEIGHT: Pixels = px(18.);
 const RECORD_ROW: Pixels = px(42.);
-const ROW_NUMBER: Pixels = px(52.);
+
+const MIN_COLUMN_WIDTH: f32 = 134.;
 const INLINE_BYTES: usize = 160;
 const PREVIEW_BYTES: usize = 4096;
 const COPY_BYTES: usize = 256 * 1024;
 const GRID_CONTEXT: &str = "DataStudioTableGrid";
 const RESULT_CONTEXT: &str = "DataStudioResults";
 const FIND_CONTEXT: &str = "DataStudioResultFind";
+
+actions!(
+    datastudio_grid,
+    [EditGridCell, ShowGridRecord, ShowGridValue, AddGridRow]
+);
 
 pub(super) fn init(cx: &mut App) {
     let (undo, redo) = if cfg!(target_os = "macos") {
@@ -60,6 +134,19 @@ pub(super) fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(find, Search, Some(RESULT_CONTEXT)),
         KeyBinding::new(find, Search, Some(FIND_CONTEXT)),
+    ]);
+    let (copy, paste, record) = if cfg!(target_os = "macos") {
+        ("cmd-c", "cmd-v", "cmd-shift-enter")
+    } else {
+        ("ctrl-c", "ctrl-v", "ctrl-shift-enter")
+    };
+    cx.bind_keys([
+        KeyBinding::new(copy, Copy, Some(RESULT_CONTEXT)),
+        KeyBinding::new(paste, Paste, Some(GRID_CONTEXT)),
+        KeyBinding::new("enter", EditGridCell, Some(RESULT_CONTEXT)),
+        KeyBinding::new("shift-enter", ShowGridValue, Some(RESULT_CONTEXT)),
+        KeyBinding::new(record, ShowGridRecord, Some(RESULT_CONTEXT)),
+        KeyBinding::new("ctrl-enter", AddGridRow, Some(GRID_CONTEXT)),
     ]);
     if cfg!(target_os = "macos") {
         cx.bind_keys([KeyBinding::new("ctrl-z", Undo, Some(GRID_CONTEXT))]);
@@ -125,14 +212,29 @@ pub(super) struct ResultsView {
     limited: bool,
     export: Option<export::ExportJob>,
     columns: Vec<Column>,
+    column_icons: Vec<ExplorerIcon>,
     page: Page,
-    display_rows: Vec<OnceCell<Vec<SharedString>>>,
+    display_rows: Vec<DisplayRow>,
     object_rows: Option<Vec<RowMarker>>,
+    object_data: Option<Page>,
+    defaults: GridDefaults,
+    page_size: usize,
+    dock: Dock,
     sort: Option<sort::Sort>,
+    bar: clauses::Bar,
+    show_types: bool,
+    stripes: bool,
+    panel: Option<Panel>,
+    chart_column: Option<usize>,
+    color_values: bool,
+    filter_editor: Option<filter::FilterEditor>,
+    filters: std::collections::BTreeMap<usize, filter::ColumnFilter>,
     query_order: Option<Arc<[usize]>>,
     pending_sort: Option<Task<()>>,
     selection: Option<Selection>,
     find: Option<find::ResultFind>,
+    find_history: Vec<SharedString>,
+    last_find: SharedString,
     editing: Option<CellEditor>,
     focus: FocusHandle,
     rows_scroll: UniformListScrollHandle,
@@ -157,22 +259,42 @@ impl ResultsView {
         source: Results,
         owner: Owner,
         workbench: WeakEntity<Workbench>,
+        defaults: GridDefaults,
         cx: &mut Context<Self>,
     ) -> Self {
-        let page = source.page(0);
+        let page = if defaults.size() == PAGE_ROWS {
+            source.page(0)
+        } else {
+            source.page_with_size(0, None, defaults.size())
+        };
         Self {
             columns: source.columns(),
+            column_icons: Vec::new(),
             limited: false,
             display_rows: display_cache(&page),
             page,
             object_rows: None,
+            object_data: None,
+            defaults,
+            page_size: defaults.size(),
+            dock: defaults.dock,
             sort: None,
+            bar: Default::default(),
+            show_types: defaults.show_types,
+            stripes: defaults.stripes,
+            panel: None,
+            chart_column: None,
+            color_values: defaults.color_values,
+            filter_editor: None,
+            filters: Default::default(),
             query_order: None,
             pending_sort: None,
             source: Arc::new(source),
             export: None,
             selection: None,
             find: None,
+            find_history: Vec::new(),
+            last_find: SharedString::default(),
             editing: None,
             focus: cx.focus_handle(),
             rows_scroll: UniformListScrollHandle::new(),
@@ -187,6 +309,7 @@ impl ResultsView {
         result: crate::desktop::live_catalog::read::ReadResults,
         engine: super::Engine,
         workbench: WeakEntity<Workbench>,
+        defaults: GridDefaults,
         cx: &mut Context<Self>,
     ) -> Self {
         let columns = result.columns.into_iter().map(|column| Column {
@@ -200,9 +323,77 @@ impl ResultsView {
             .map(|row| row.into_iter().map(|cell| cell.map(Into::into)).collect())
             .collect();
         let source = Results::snapshot(engine, columns.collect(), rows);
-        let mut view = Self::new(source, Owner::Query, workbench, cx);
+        let mut view = Self::new(source, Owner::Query, workbench, defaults, cx);
         view.limited = result.limited;
         view
+    }
+
+    pub(super) fn set_structure_icons(
+        &mut self,
+        columns: &[crate::desktop::live_catalog::read::StructureColumn],
+    ) {
+        if columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .eq(self.columns.iter().map(|c| c.name.as_ref()))
+        {
+            self.column_icons = columns
+                .iter()
+                .map(|c| {
+                    if c.primary_key > 0 {
+                        ExplorerIcon::Primary
+                    } else if c.nullable {
+                        ExplorerIcon::Column
+                    } else {
+                        ExplorerIcon::Required
+                    }
+                })
+                .collect();
+        }
+    }
+
+    pub(super) fn can_auto_refresh(&self, window: &Window, cx: &App) -> bool {
+        self.selection.is_none()
+            && self.find.is_none()
+            && self.pending_sort.is_none()
+            && self.export.is_none()
+            && self.filter_editor.is_none()
+            && !self.bar.focused(window, cx)
+    }
+
+    pub(super) fn restore_view(
+        &mut self,
+        previous: &Self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_types = previous.show_types;
+        self.dock = previous.dock;
+        if self.page_size != previous.page_size {
+            self.page_size = previous.page_size;
+            self.show_query_page(0, cx);
+        }
+        self.stripes = previous.stripes;
+        self.color_values = previous.color_values;
+        self.panel = previous.panel;
+        if self
+            .columns
+            .iter()
+            .map(|c| (&c.name, c.data_type))
+            .ne(previous.columns.iter().map(|c| (&c.name, c.data_type)))
+        {
+            return;
+        }
+        self.columns.clone_from(&previous.columns);
+        self.chart_column = previous.chart_column;
+        self.sort.clone_from(&previous.sort);
+        self.filters.clone_from(&previous.filters);
+        self.bar.clone_from(&previous.bar);
+        if self.sort.is_some() || self.has_filters() {
+            self.page.rows.clear();
+            self.display_rows.clear();
+            self.refresh_order(window, cx);
+        }
     }
 
     pub(super) fn entry_focus(&self) -> FocusHandle {
@@ -214,16 +405,63 @@ impl ResultsView {
         (mut page, mut rows, columns): (Page, Vec<RowMarker>, Vec<Column>),
         cx: &mut Context<Self>,
     ) {
+        self.filter_editor = None;
+        self.filters = std::mem::take(&mut self.filters)
+            .into_iter()
+            .filter_map(|(index, filter)| {
+                let previous = self.columns.get(index)?;
+                let index = columns.iter().position(|column| {
+                    column.name == previous.name && column.data_type == filter.kind
+                })?;
+                Some((index, filter))
+            })
+            .collect();
+        if columns.len() != self.columns.len()
+            || columns
+                .iter()
+                .zip(&self.columns)
+                .any(|(a, b)| a.name != b.name || a.data_type != b.data_type)
+        {
+            self.bar = clauses::Bar::default();
+            self.chart_column = None;
+        }
+        if self.has_filters() {
+            (page.rows, rows) = std::mem::take(&mut page.rows)
+                .into_iter()
+                .zip(std::mem::take(&mut rows))
+                .filter(|(cells, _)| {
+                    self.filters
+                        .iter()
+                        .all(|(column, filter)| filter.matches(&cells[*column]))
+                        && self
+                            .bar
+                            .conditions
+                            .iter()
+                            .all(|c| c.matches(|i| cells[i].clone()))
+                })
+                .unzip();
+        }
         if let Some(sort) = &mut self.sort {
             let name = self.columns.get(sort.column).map(|column| &column.name);
             if let Some(column) = columns.iter().position(|column| Some(&column.name) == name) {
                 sort.column = column;
+                for extra in self.bar.extra.iter().rev() {
+                    sort::reorder_table(
+                        &mut page.rows,
+                        &mut rows,
+                        extra,
+                        columns[extra.column].data_type,
+                    );
+                }
                 sort::reorder_table(&mut page.rows, &mut rows, sort, columns[column].data_type);
             } else {
                 self.sort = None;
             }
         }
         self.columns = columns;
+        let visible = paging::slice(&page, 0, self.page_size);
+        self.object_data = Some(page);
+        let page = visible;
         self.display_rows = display_cache(&page);
         self.page = page;
         self.object_rows = Some(rows);
@@ -250,36 +488,87 @@ impl ResultsView {
     pub(super) fn set_workspace_rows(&mut self, source: &Rows, cx: &mut Context<Self>) {
         let recovery = self.editing.take_if(|edit| edit.row.is_none());
         self.set_object_page(self.workspace_page(source), cx);
+        self.column_icons = (0..self.columns.len())
+            .map(|i| {
+                if i == 0 {
+                    ExplorerIcon::Primary
+                } else if source.required(i) {
+                    ExplorerIcon::Required
+                } else {
+                    ExplorerIcon::Column
+                }
+            })
+            .collect();
         self.editing = recovery;
     }
 
+    pub(super) fn retrieved_rows(&self) -> (usize, bool) {
+        (self.source.len(), self.limited)
+    }
+
+    fn grid_surface(&self, cx: &App) -> Hsla {
+        if matches!(self.owner, Owner::Query)
+            && let Some(owner) = self.workbench.upgrade()
+        {
+            return owner
+                .read(cx)
+                .preferences
+                .appearance
+                .output_colors(cx.theme())
+                .surface;
+        }
+        cx.theme().table
+    }
+
     pub(super) fn is_empty(&self) -> bool {
-        self.total() == 0
+        self.total() == 0 && !self.has_filters()
     }
 
     fn row_slot(&self, row: usize) -> Option<usize> {
-        self.object_rows.as_ref()?.get(row).map(|(slot, _)| *slot)
+        self.visible_markers()?
+            .get(self.page_row(row))
+            .map(|(slot, _)| *slot)
     }
-
+    fn visible_markers(&self) -> Option<&[RowMarker]> {
+        paging::markers(self.full_page(), self.object_rows.as_deref()?)
+    }
     fn row_for_slot(&self, slot: usize) -> Option<usize> {
-        self.object_rows
-            .as_ref()?
+        self.visible_markers()?
             .iter()
             .position(|(id, _)| *id == slot)
+            .and_then(|index| self.display_row(index))
     }
-
     pub(super) fn refresh_inline_rows(&mut self, rows: &Rows, cx: &mut Context<Self>) {
         let selection = self.selection;
         let selected_slot = selection.and_then(|selection| self.row_slot(selection.cursor.row));
         let editing = self.editing.take();
+        let old_start = self.page.start;
         self.set_workspace_rows(rows, cx);
+        let slot = editing.as_ref().map(|e| e.original.slot).or(selected_slot);
+        let anchor = slot
+            .and_then(|slot| {
+                self.object_rows
+                    .as_ref()?
+                    .iter()
+                    .position(|(id, _)| *id == slot)
+            })
+            .unwrap_or(old_start);
+        let page = anchor.min(self.total().saturating_sub(1)) / self.page_size;
+        if page > 0 {
+            self.show_query_page(page, cx);
+        }
 
         // Keep an editor attached to the original record if another grid refreshes the sort.
         if let Some(mut edit) = editing {
             edit.row = self.row_for_slot(edit.original.slot);
             self.editing = Some(edit);
         }
-        self.selection = if self.sort.is_some() {
+        self.selection = if self.page_size < self.total()
+            || self.page.start != old_start
+            || self.find.is_some()
+            || self.sort.is_some()
+            || self.has_filters()
+        {
             selection.filter(|s| s.cursor == s.anchor).and_then(|s| {
                 let row = self.row_for_slot(selected_slot?)?;
                 let position = Position {
@@ -348,8 +637,10 @@ impl ResultsView {
                 view.finish_inline(input.read(cx).value().to_string(), window, cx);
             }
         });
+        let row = self.page_row(position.row);
+        self.dismiss_find(cx);
         self.editing = Some(CellEditor {
-            row: Some(position.row),
+            row: Some(row),
             display_column: position.column,
             table,
             column,
@@ -357,7 +648,6 @@ impl ResultsView {
             input: input.clone(),
             _events: events,
         });
-        self.find = None;
         window.on_next_frame(move |window, cx| {
             focus.focus(window, cx);
             input.update(cx, |input, cx| input.select_all(window, cx));
@@ -504,11 +794,19 @@ impl ResultsView {
     }
 
     fn total(&self) -> usize {
-        self.object_rows
-            .as_ref()
-            .map_or_else(|| self.source.len(), Vec::len)
+        self.object_rows.as_ref().map_or_else(
+            || {
+                self.query_order
+                    .as_ref()
+                    .map_or_else(|| self.source.len(), |order| order.len())
+            },
+            Vec::len,
+        )
     }
 
+    fn has_filters(&self) -> bool {
+        !self.filters.is_empty() || !self.bar.conditions.is_empty()
+    }
     fn grid(&self) -> bool {
         self.source.layout() == Layout::Grid
     }
@@ -577,21 +875,23 @@ impl ResultsView {
         self.rows_scroll
             .scroll_to_item(position.row, ScrollStrategy::Top);
         if self.grid() {
-            let x = self.columns[..position.column]
-                .iter()
-                .fold(ROW_NUMBER, |left, col| left + px(col.width));
-            let right = x + px(self.columns[position.column].width);
-            let left = -self.columns_scroll.offset().x;
-            let width = self.columns_scroll.bounds().size.width;
-            let offset = left.clamp(right - width, x.max(right - width));
-            self.columns_scroll
-                .set_offset(point(-offset.max(px(0.)), px(0.)));
+            let offset = viewport::reveal_column(
+                &self.columns,
+                position.column,
+                self.row_number_width(),
+                -self.columns_scroll.offset().x,
+                self.columns_scroll.bounds().size.width,
+            );
+            self.columns_scroll.set_offset(point(-offset, px(0.)));
         }
     }
 
     fn change_page(&mut self, direction: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let index = self.page.start / PAGE_ROWS;
-        let last = self.total().saturating_sub(1) / PAGE_ROWS;
+        if self.editing.is_some() || self.pending_sort.is_some() {
+            return;
+        }
+        let index = self.page.start / self.page_size;
+        let last = self.total().saturating_sub(1) / self.page_size;
         let next = index.saturating_add_signed(direction).min(last);
         if next == index {
             return;
@@ -601,7 +901,12 @@ impl ResultsView {
     }
 
     fn show_query_page(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.page = self.source.ordered_page(index, self.query_order.as_deref());
+        self.page = if let Some(data) = &self.object_data {
+            paging::slice(data, index, self.page_size)
+        } else {
+            self.source
+                .page_with_size(index, self.query_order.as_deref(), self.page_size)
+        };
         self.display_rows = display_cache(&self.page);
         self.rows_scroll
             .scroll_to_item_strict(0, ScrollStrategy::Top);
@@ -616,7 +921,9 @@ impl ResultsView {
         if !self.focus.is_focused(window) || self.editing.is_some() {
             return;
         }
-        if (modifiers.platform || modifiers.control)
+        if cfg!(target_os = "macos")
+            && modifiers.control
+            && !modifiers.platform
             && !modifiers.shift
             && !modifiers.alt
             && key == "v"
@@ -626,11 +933,9 @@ impl ResultsView {
             cx.stop_propagation();
             return;
         }
-        if modifiers.secondary(cx) && key == "c" && !modifiers.shift && !modifiers.alt {
-            if self.selection.is_some() {
-                self.copy(false, cx);
-                cx.stop_propagation();
-            }
+        if key == "escape" && self.find.is_some() {
+            self.close_find(window, cx);
+            cx.stop_propagation();
             return;
         }
         if modifiers.alt || modifiers.control || modifiers.platform || self.page.rows.is_empty() {
@@ -644,18 +949,12 @@ impl ResultsView {
         };
         let mut cursor = self.selection.map_or(Position::default(), |s| s.cursor);
         match key {
-            "escape" if self.find.is_some() => self.close_find(window, cx),
             "escape" if self.selection.is_some() => {
                 self.selection = None;
                 self.selection_changed(cx);
             }
             "f2" if self.selection.is_some() => {
                 self.begin_inline(cursor, window, cx);
-            }
-            "enter" if self.selection.is_some() => {
-                if !self.begin_inline(cursor, window, cx) {
-                    self.preview(window, cx);
-                }
             }
             "pageup" => self.change_page(-1, window, cx),
             "pagedown" => self.change_page(1, window, cx),
@@ -709,7 +1008,7 @@ impl ResultsView {
                         "{} · {} · Row {}",
                         column.name,
                         column.data_type,
-                        self.page.start + cursor.row + 1
+                        self.page.start + self.page_row(cursor.row) + 1
                     ),
                     cell_text(&row[cursor.column]),
                 )
@@ -724,22 +1023,23 @@ impl ResultsView {
             ),
         };
         let (value, truncated) = prefix(value, PREVIEW_BYTES);
+        let width = crate::desktop::dialog::preview_width(value);
         let value = SharedString::from(value.to_owned());
-        window.open_dialog(cx, move |dialog, window, cx| {
+        crate::desktop::dialog::open(window, cx, move |dialog, window, cx| {
             dialog
                 .centered()
                 .entrance(gpui_kit::component::dialog::DialogEntrance::None)
-                .w((window.viewport_size().width - px(48.)).clamp(px(200.), px(620.)))
+                .width(width)
                 .title(title.clone())
                 .child(
                     pane()
-                        .gap_2()
+                        .gap(px(6.))
                         .child(
                             div()
                                 .id("bounded-value")
                                 .max_h((window.viewport_size().height * 0.45).min(px(320.)))
                                 .overflow_y_scroll()
-                                .p_2()
+                                .p(px(6.))
                                 .font_family(cx.theme().mono_font_family.clone())
                                 .text_size(px(13.))
                                 .child(value.clone()),
@@ -749,21 +1049,34 @@ impl ResultsView {
         });
     }
 
+    fn row_number_width(&self) -> Pixels {
+        let digits = (self.page.start + self.full_page().rows.len())
+            .max(1)
+            .ilog10()
+            + 1;
+        px((digits as f32 * 8. + 10.).max(34.))
+    }
     fn column_box(&self, width: Pixels, cx: &App) -> Div {
         div()
             .w(width)
             .flex_shrink_0()
             .min_w_0()
-            .px_1p5()
+            .px(px(4.))
             .border_r_1()
             .border_color(cx.theme().border)
             .overflow_hidden()
     }
 
+    fn column_icon(&self, index: usize) -> ExplorerIcon {
+        self.column_icons
+            .get(index)
+            .copied()
+            .unwrap_or(ExplorerIcon::Column)
+    }
     fn header(&self, cx: &Context<Self>) -> Div {
         div()
             .flex()
-            .h(px(33.))
+            .h(px(if self.show_types { 33. } else { 27. }))
             .flex_shrink_0()
             .items_stretch()
             .bg(cx.theme().table_head)
@@ -771,7 +1084,7 @@ impl ResultsView {
             .border_b_1()
             .border_color(cx.theme().border)
             .child(
-                self.column_box(ROW_NUMBER, cx)
+                self.column_box(self.row_number_width(), cx)
                     .id("select-result-page")
                     .role(Role::Button)
                     .aria_label("Select all rows on this page")
@@ -779,14 +1092,14 @@ impl ResultsView {
                     .items_center()
                     .justify_end()
                     .text_color(cx.theme().muted_foreground)
-                    .child("#")
                     .on_click(cx.listener(|view, _, window, cx| view.select_page(window, cx))),
             )
             .children(self.columns.iter().enumerate().map(|(position, col)| {
                 let direction = self
                     .sort
-                    .as_ref()
-                    .filter(|sort| sort.column == position)
+                    .iter()
+                    .chain(self.bar.extra.iter())
+                    .find(|sort| sort.column == position)
                     .map(|sort| sort.direction);
                 let label = match direction {
                     Some(direction) => {
@@ -800,81 +1113,110 @@ impl ResultsView {
                     cx.theme().muted_foreground
                 };
                 let header = self
-                    .column_box(px(col.width), cx)
+                    .column_box(px(col.width.max(MIN_COLUMN_WIDTH)), cx)
                     .id(("column-header", position))
+                    .when(
+                        self.selection
+                            .is_some_and(|s| s.columns().contains(&position)),
+                        |cell| cell.bg(cx.theme().table_active),
+                    )
                     .role(Role::ColumnHeader)
-                    .aria_label(label)
-                    .focusable()
-                    .tab_stop(true)
-                    .focus_visible(|style| style.bg(cx.theme().accent))
-                    .hover(|style| style.bg(cx.theme().table_hover))
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .flex()
                     .items_center()
-                    .gap_1()
-                    .line_height(px(13.))
-                    .child(
+                    .gap(px(2.))
+                    .line_height(px(if self.show_types { 13. } else { 18. }))
+                    .children(Some(
+                        self.column_icon(position)
+                            .glyph(cx.theme().mode.is_dark(), false),
+                    ))
+                    .child(hover_hint(
                         div()
+                            .id(("sort-column", position))
+                            .role(Role::Button)
+                            .aria_label(label)
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_visible(|style| style.bg(cx.theme().accent))
+                            .hover(|style| style.bg(cx.theme().table_hover))
+                            .cursor_pointer()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
                             .child(
                                 div()
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_family(cx.theme().mono_font_family.clone())
                                     .truncate()
                                     .child(col.name.clone().into_owned()),
                             )
-                            .child(
+                            .children(self.show_types.then(|| {
                                 div()
                                     .text_size(px(12.))
+                                    .font_family(cx.theme().mono_font_family.clone())
                                     .text_color(cx.theme().muted_foreground)
                                     .truncate()
-                                    .child(col.data_type),
+                                    .child(col.data_type)
+                            }))
+                            .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
+                                if event.modifiers().shift {
+                                    view.select_axis(None, Some(position), true, window, cx);
+                                } else {
+                                    view.cycle_sort(position, window, cx);
+                                }
+                            })),
+                        "Click to sort. Shift-click to select the column.",
+                        None,
+                    ))
+                    .child(self.filter_trigger(position, cx))
+                    .child(hover_hint(
+                        icon_button(
+                            ("sort-direction", position),
+                            direction.map_or_else(
+                                || {
+                                    gpui_kit::component::Icon::default()
+                                        .path("explorer/sort-pair.svg")
+                                },
+                                |d| gpui_kit::component::Icon::new(d.icon()),
                             ),
-                    )
-                    .child(
-                        Icon::new(direction.map_or(IconName::ArrowUpDown, sort::Direction::icon))
-                            .size(px(13.))
-                            .flex_shrink_0()
-                            .text_color(accent),
-                    )
-                    .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
-                        if event.modifiers().shift {
-                            view.select_axis(None, Some(position), true, window, cx);
-                        } else {
-                            view.cycle_sort(position, window, cx);
-                        }
-                    }));
+                            format!("Sort {}", col.name),
+                        )
+                        .size(px(22.))
+                        .text_color(accent)
+                        .disabled(self.editing.is_some() || self.pending_sort.is_some())
+                        .on_click(cx.listener(
+                            move |view, _, window, cx| view.cycle_sort(position, window, cx),
+                        )),
+                        "Sort this column",
+                        None,
+                    ));
                 let results = cx.weak_entity();
                 let workbench = self.workbench.clone();
                 let table = self.owner.table();
-                hover_hint(
-                    header,
-                    "Click to sort. Shift-click to select the column.",
-                    None,
-                )
-                .context_menu(move |menu, _, cx| {
-                    let results = results.clone();
-                    let menu = menu.accessibility_label("Column actions").item(
-                        PopupMenuItem::new("Select Column").on_click(move |_, window, cx| {
-                            let _ = results.update(cx, |view, cx| {
-                                view.select_axis(None, Some(position), false, window, cx)
-                            });
-                        }),
-                    );
-                    let Some(table) = table else { return menu };
-                    let Some(view) = workbench.upgrade() else {
-                        return menu;
-                    };
-                    let profile = &view.read(cx).profiles[table.profile];
-                    if !profile.has_table(table) || !relational(table.engine) {
-                        return menu;
-                    }
-                    let workbench = workbench.clone();
-                    menu.item(
-                        crate::desktop::chrome::menu_command(IconName::Columns2, "Open Structure")
+                header
+                    .context_menu(move |menu, _, cx| {
+                        let results = results.clone();
+                        let menu = menu.accessibility_label("Column actions").item(
+                            PopupMenuItem::new("Select Column").on_click(move |_, window, cx| {
+                                let _ = results.update(cx, |view, cx| {
+                                    view.select_axis(None, Some(position), false, window, cx)
+                                });
+                            }),
+                        );
+                        let Some(table) = table else { return menu };
+                        let Some(view) = workbench.upgrade() else {
+                            return menu;
+                        };
+                        let profile = &view.read(cx).profiles[table.profile];
+                        if !profile.has_table(table) || !relational(table.engine) {
+                            return menu;
+                        }
+                        let workbench = workbench.clone();
+                        menu.item(
+                            crate::desktop::chrome::menu_command(
+                                IconName::Columns2,
+                                "Open Structure",
+                            )
                             .on_click(move |_, window, cx| {
                                 let _ = workbench.update(cx, |view, cx| {
                                     if !view.profiles[table.profile].has_table(table) {
@@ -885,9 +1227,9 @@ impl ResultsView {
                                     view.reveal_tab(table.profile, super::Tab::Object, window, cx);
                                 });
                             }),
-                    )
-                })
-                .into_any_element()
+                        )
+                    })
+                    .into_any_element()
             }))
     }
 
@@ -896,8 +1238,8 @@ impl ResultsView {
             .relative()
             .flex()
             .items_center()
-            .text_size(GRID_TEXT_SIZE)
-            .line_height(GRID_LINE_HEIGHT)
+            .text_size(self.defaults.font())
+            .line_height(self.defaults.leading())
     }
 
     fn focus_edge(cx: &App) -> Div {
@@ -905,7 +1247,7 @@ impl ResultsView {
             .absolute()
             .inset_0()
             .border_1()
-            .border_color(cx.theme().ring)
+            .border_color(cx.theme().table_active_border)
     }
 
     fn selectable(&self, base: Div, position: Position, cx: &Context<Self>) -> Stateful<Div> {
@@ -920,13 +1262,30 @@ impl ResultsView {
         base.id(("result-cell", position.column))
             .relative()
             .cursor_pointer()
-            .when(selection.is_none(), |base| {
+            .when(
+                self.color_values
+                    && selection.is_none()
+                    && self.selection.is_some_and(|s| {
+                        self.page.rows[s.cursor.row][s.cursor.column]
+                            == self.page.rows[position.row][position.column]
+                    }),
+                |b| b.bg(cx.theme().info.opacity(0.16)),
+            )
+            .when(found, |base| {
+                base.bg(if cx.theme().mode.is_dark() {
+                    rgb(0x104957)
+                } else {
+                    rgb(0xc3edf1)
+                })
+            })
+            .when(selection.is_none() && !found, |base| {
                 base.hover(|style| style.bg(cx.theme().table_hover))
             })
             .when(selection.is_some(), |base| {
-                base.bg(cx.theme().accent)
-                    .text_color(cx.theme().accent_foreground)
+                base.bg(cx.theme().table_active)
+                    .text_color(cx.theme().table_head_foreground)
             })
+            .when(active, |base| base.child(Self::focus_edge(cx)))
             .children(selection.filter(|_| !active).map(|selection| {
                 let rows = selection.rows();
                 let columns = selection.columns();
@@ -936,19 +1295,11 @@ impl ResultsView {
                     .bottom_0()
                     .left_0()
                     .right_0()
-                    .border_color(cx.theme().accent_foreground)
+                    .border_color(cx.theme().table_active_border)
                     .when(position.row == rows.start, |edge| edge.border_t_1())
                     .when(position.row + 1 == rows.end, |edge| edge.border_b_1())
                     .when(position.column == columns.start, |edge| edge.border_l_1())
                     .when(position.column + 1 == columns.end, |edge| edge.border_r_1())
-            }))
-            .children(active.then(|| Self::focus_edge(cx)))
-            .children(found.then(|| {
-                div()
-                    .absolute()
-                    .inset_0()
-                    .border_1()
-                    .border_color(cx.theme().warning)
             }))
             .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
                 if view.editing.as_ref().is_some_and(|edit| edit.row.is_none()) {
@@ -1003,35 +1354,52 @@ impl ResultsView {
             )
     }
 
-    fn row(&self, index: usize, cx: &Context<Self>) -> AnyElement {
+    fn row(&self, index: usize, visible: &ColumnWindow, cx: &Context<Self>) -> AnyElement {
         let data = &self.page.rows[index];
-        let marker = self.object_rows.as_ref().map(|rows| rows[index]);
+        let marker = self
+            .visible_markers()
+            .map(|rows| rows[self.page_row(index)]);
         let staged = marker.and_then(|(_, kind)| kind);
         let line = div()
             .id(("result-row", marker.map_or(index, |(slot, _)| slot)))
             .w_full()
             .when(staged.is_some(), |row| row.bg(cx.theme().muted))
-            .when(staged.is_none() && self.grid() && index % 2 == 1, |row| {
-                row.bg(cx.theme().table_even)
+            .when(
+                staged.is_none() && self.grid() && self.stripes && index % 2 == 1,
+                |row| row.bg(cx.theme().table_even),
+            )
+            .h(if self.grid() {
+                self.defaults.row_height()
+            } else {
+                RECORD_ROW
             })
-            .h(if self.grid() { GRID_ROW } else { RECORD_ROW })
             .border_b_1()
             .border_color(cx.theme().border);
         let line = match self.source.layout() {
             Layout::Grid => {
-                let display = self.display_rows[index].get_or_init(|| format_row(data));
+                let display = &self.display_rows[index];
                 line.flex()
                     .items_stretch()
                     .child(
-                        self.column_box(ROW_NUMBER, cx)
+                        self.column_box(self.row_number_width(), cx)
                             .id(("result-row-header", index))
                             .role(Role::RowHeader)
-                            .aria_label(format!("Select row {}", self.page.start + index + 1))
+                            .aria_label(format!(
+                                "Select row {}",
+                                self.page.start + self.page_row(index) + 1
+                            ))
                             .flex()
                             .items_center()
                             .justify_end()
                             .bg(cx.theme().sidebar)
-                            .text_color(cx.theme().muted_foreground)
+                            .text_color(cx.theme().muted_foreground.opacity(0.68))
+                            .when(
+                                self.selection.is_some_and(|s| s.rows().contains(&index)),
+                                |b| {
+                                    b.bg(cx.theme().table_active)
+                                        .text_color(cx.theme().table_head_foreground)
+                                },
+                            )
                             .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
                                 view.select_axis(
                                     Some(index),
@@ -1050,56 +1418,85 @@ impl ResultsView {
                                     } else {
                                         cx.theme().foreground
                                     })
-                                    .child(kind.label())
+                                    .child(match kind {
+                                        Kind::Delete => "−",
+                                        Kind::Insert => "+",
+                                        _ => "•",
+                                    })
                             } else {
-                                div().child((self.page.start + index + 1).to_string())
+                                div()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .child((self.page.start + self.page_row(index) + 1).to_string())
                             }),
                     )
-                    .children(self.columns.iter().zip(data.iter()).enumerate().map(
-                        |(column, (col, value))| {
-                            let position = Position { row: index, column };
-                            if let Some(edit) = &self.editing
-                                && edit.row == Some(index)
-                                && edit.display_column == column
-                            {
-                                return self
-                                    .grid_cell(px(col.width), cx)
-                                    .id(("inline-cell", column))
-                                    .child(Self::focus_edge(cx))
-                                    .capture_key_down(cx.listener(
-                                        |view, event: &KeyDownEvent, window, cx| {
-                                            if event.keystroke.key == "escape" {
-                                                view.cancel_inline(window, cx);
-                                                cx.stop_propagation();
-                                            }
-                                        },
-                                    ))
-                                    .child(
-                                        Input::new(&edit.input)
-                                            .appearance(false)
-                                            .size_full()
-                                            .p_0()
-                                            .min_w_0()
-                                            .font_family(cx.theme().mono_font_family.clone())
-                                            .text_size(GRID_TEXT_SIZE)
-                                            .line_height(GRID_LINE_HEIGHT)
-                                            .aria_label(format!("Edit {}", col.name)),
-                                    )
-                                    .into_any_element();
-                            }
-                            self.selectable(self.grid_cell(px(col.width), cx), position, cx)
+                    .when(visible.before > px(0.), |d| {
+                        d.child(div().w(visible.before).flex_shrink_0())
+                    })
+                    .children(visible.columns.clone().map(|column| {
+                        let col = &self.columns[column];
+                        let value = &data[column];
+                        let position = Position { row: index, column };
+                        if let Some(edit) = &self.editing
+                            && edit.row == Some(index)
+                            && edit.display_column == column
+                        {
+                            return self
+                                .grid_cell(px(col.width.max(MIN_COLUMN_WIDTH)), cx)
+                                .id(("inline-cell", column))
+                                .child(Self::focus_edge(cx))
+                                .capture_key_down(cx.listener(
+                                    |view, event: &KeyDownEvent, window, cx| {
+                                        if event.keystroke.key == "escape" {
+                                            view.cancel_inline(window, cx);
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                ))
                                 .child(
-                                    div()
-                                        .w_full()
-                                        .truncate()
-                                        .when(value.is_none(), |cell| {
-                                            cell.text_color(cx.theme().muted_foreground)
-                                        })
-                                        .child(display[column].clone()),
+                                    Input::new(&edit.input)
+                                        .appearance(false)
+                                        .size_full()
+                                        .p_0()
+                                        .min_w_0()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_size(self.defaults.font())
+                                        .line_height(self.defaults.leading())
+                                        .aria_label(format!("Edit {}", col.name)),
                                 )
-                                .into_any_element()
-                        },
-                    ))
+                                .into_any_element();
+                        }
+                        self.selectable(
+                            self.grid_cell(px(col.width.max(MIN_COLUMN_WIDTH)), cx),
+                            position,
+                            cx,
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .truncate()
+                                .when(sort::numeric(col.data_type), |cell| cell.text_right())
+                                .when(
+                                    value.is_none()
+                                        && !self.selection.is_some_and(|s| s.contains(position)),
+                                    |cell| cell.text_color(cx.theme().muted_foreground),
+                                )
+                                .child(display.text(data, column)),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |v, _, w, c| {
+                                if v.editing.is_none() && v.pending_sort.is_none() {
+                                    v.focus.focus(w, c);
+                                    if !v.selection.is_some_and(|s| s.contains(position)) {
+                                        v.select(position, false, c);
+                                    }
+                                }
+                            }),
+                        )
+                        .context_menu(self.cell_menu(position, cx))
+                        .into_any_element()
+                    }))
             }
             layout => {
                 let (identity, value) = match layout {
@@ -1135,14 +1532,21 @@ impl ResultsView {
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
+                            .font_family(cx.theme().mono_font_family.clone())
                             .truncate()
                             .child(identity),
                     )
-                    .child(div().truncate().child(inline(cell_text(value)))),
+                    .child(
+                        div()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .truncate()
+                            .child(inline(cell_text(value))),
+                    ),
                 )
             }
         };
-        if let (Some(table), Some((row, kind))) = (self.owner.table(), marker)
+        if !self.grid()
+            && let (Some(table), Some((row, kind))) = (self.owner.table(), marker)
             && kind != Some(Kind::Delete)
         {
             let workbench = self.workbench.clone();
@@ -1194,113 +1598,302 @@ impl ResultsView {
         }
     }
 
-    fn controls(&self, cx: &Context<Self>) -> Div {
-        let size = self.total();
-        let end = self.page.start + self.page.rows.len();
-        let noun = match self.source.layout() {
-            Layout::Grid => "rows",
-            Layout::Documents => "documents",
-            Layout::Keys => "keys",
-        };
-        let count = if size > PAGE_ROWS {
-            format!("{}–{} of {size} {noun}", self.page.start + 1, end)
-        } else if size == 1 {
-            format!("1 {}", noun.trim_end_matches('s'))
-        } else {
-            format!("{size} {noun}")
-        };
-        table_controls(cx)
-            .gap_1()
-            .child(Label::new(count).text_color(cx.theme().muted_foreground))
+    fn controls(&self, tools: Option<TableTools>, cx: &Context<Self>) -> Div {
+        let (leading, sql) = tools.map_or((None, None), |t| (Some(t.leading), t.sql));
+        let left = tool_group()
+            .when_some(leading, |g, tools| {
+                g.child(tools).child(actions::divider(cx))
+            })
+            .children(
+                self.owner
+                    .table()
+                    .filter(|_| self.grid())
+                    .map(|table| self.editing_tools(table, cx)),
+            )
+            .children((self.dock == Dock::Toolbar).then(|| self.pager(cx)))
             .when(self.limited, |bar| {
                 bar.child(
                     Label::new("Result limit reached").text_color(cx.theme().muted_foreground),
                 )
             })
-            .children((size > PAGE_ROWS).then(|| {
-                icon_button("previous-page", IconName::ChevronLeft, "Previous page")
-                    .size(px(26.))
-                    .disabled(self.page.start == 0)
-                    .on_click(cx.listener(|view, _, window, cx| view.change_page(-1, window, cx)))
-            }))
-            .children((size > PAGE_ROWS).then(|| {
-                icon_button("next-page", IconName::ChevronRight, "Next page")
-                    .size(px(26.))
-                    .disabled(end == size)
-                    .on_click(cx.listener(|view, _, window, cx| view.change_page(1, window, cx)))
-            }))
             .child(
-                hover_hint(
-                    icon_button("find-results", IconName::Search, "Find in this page"),
-                    "Find in this page",
-                    Some((&Search, RESULT_CONTEXT)),
-                )
-                .size(px(26.))
-                .disabled(
-                    self.editing.is_some() || (self.find.is_none() && self.page.rows.is_empty()),
-                )
-                .on_click(cx.listener(|view, _, window, cx| view.open_find(window, cx))),
+                Glyph::Search
+                    .button("find-results", "Find on Current Page", cx)
+                    .pressed(self.find.is_some(), cx)
+                    .unavailable(self.editing.is_some())
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        if view.find.is_some() {
+                            view.close_find(window, cx)
+                        } else {
+                            view.open_find(window, cx)
+                        }
+                    })),
             )
+            .children(self.grid().then(|| self.view_tools(cx)));
+        let right = tool_group()
+            .when_some(sql, |g, sql| g.child(sql).child(actions::divider(cx)))
             .child(
-                icon_button("result-copy", IconName::Copy, "Copy selected results")
-                    .size(px(26.))
-                    .disabled(self.selection.is_none())
+                Glyph::Copy
+                    .button("result-copy", "Copy selected results", cx)
+                    .unavailable(self.selection.is_none())
                     .on_click(cx.listener(|view, _, _, cx| view.copy(false, cx))),
             )
             .children(self.grid().then(|| {
-                command("result-copy-headers", IconName::Copy, "Copy with Headers")
-                    .h(px(26.))
-                    .disabled(self.selection.is_none())
+                Glyph::ClipboardCopy
+                    .button("result-copy-headers", "Copy with Headers", cx)
+                    .unavailable(self.selection.is_none())
                     .on_click(cx.listener(|view, _, _, cx| view.copy(true, cx)))
             }))
-            .child(
-                icon_button("result-preview", IconName::Eye, "Preview focused value")
-                    .size(px(26.))
-                    .disabled(self.selection.is_none())
-                    .when(self.selection.is_some(), |button| {
-                        hover_hint(button, "Preview focused value", None)
-                    })
-                    .on_click(cx.listener(|view, _, window, cx| view.preview(window, cx))),
+            .children((!self.filters.is_empty()).then(|| {
+                command("clear-result-filters", IconName::X, "Clear filters")
+                    .h(px(26.))
+                    .unavailable(self.editing.is_some() || self.pending_sort.is_some())
+                    .on_click(cx.listener(|view, _, window, cx| view.clear_filters(window, cx)))
+            }))
+            .children(
+                (self.grid() || matches!(self.owner, Owner::Query)).then(|| self.csv_control(cx)),
             )
-            .children(matches!(self.owner, Owner::Query).then(|| self.csv_control(cx)))
-            .children(self.copy_status.map(Label::new))
+            .child(
+                Glyph::Eye
+                    .button("result-preview", "Preview focused value", cx)
+                    .unavailable(self.selection.is_none())
+                    .on_click(cx.listener(|view, _, window, cx| view.preview(window, cx))),
+            );
+        action_bar(left, right, cx)
+            .bg(self.grid_surface(cx))
+            .children(self.grid().then(|| self.settings_tools(cx)))
+    }
+}
+
+pub(super) fn tool_group() -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .flex_shrink_0()
+        .whitespace_nowrap()
+}
+
+// Keep the gear anchored while wide groups scroll as a single strip in split panes.
+fn action_bar(left: Div, right: Div, cx: &App) -> Div {
+    table_controls(cx)
+        .flex_nowrap()
+        .min_w_0()
+        .h(px(34.))
+        .bg(cx.theme().table)
+        .gap(px(4.))
+        .px_2()
+        .child(ToolStrip { left, right })
+}
+
+#[derive(IntoElement)]
+struct ToolStrip {
+    left: Div,
+    right: Div,
+}
+
+fn toolbar_step(offset: Pixels, width: Pixels, max: Pixels, forward: bool) -> Pixels {
+    // Leave some overlap so an action at the cut edge becomes fully visible.
+    let step = (width - px(56.)).max(width / 2.);
+    (if forward {
+        offset - step
+    } else {
+        offset + step
+    })
+    .clamp(-max, px(0.))
+}
+
+impl RenderOnce for ToolStrip {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        use gpui_kit::base::ElementExt;
+        let state = window.use_state(cx, |_, _| {
+            (ScrollHandle::new(), std::cell::Cell::new(false))
+        });
+        let (scroll, visible) = state.read(cx);
+        let arrows = visible.get();
+        let button = |forward| {
+            let handle = scroll.clone();
+            let (id, icon, label) = if forward {
+                (
+                    "toolbar-forward",
+                    IconName::ChevronRight,
+                    "Scroll toolbar right",
+                )
+            } else {
+                ("toolbar-back", IconName::ChevronLeft, "Scroll toolbar left")
+            };
+            hover_hint(icon_button(id, icon, label), label, None)
+                .size(px(22.))
+                .on_click(move |_, window, _| {
+                    let x = toolbar_step(
+                        handle.offset().x,
+                        handle.bounds().size.width,
+                        handle.max_offset().x,
+                        forward,
+                    );
+                    handle.set_offset(point(x, px(0.)));
+                    window.refresh();
+                })
+        };
+        div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .items_center()
+            .child(action_strip(self.left, self.right).track_scroll(scroll))
+            .when(arrows, |bar| {
+                bar.child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .w(px(44.))
+                        .child(button(false))
+                        .child(button(true)),
+                )
+            })
+            .on_prepaint(move |_, window, cx| {
+                let (scroll, visible) = state.read(cx);
+                // Discount the space reserved by the arrows when resizing back.
+                let overflow = scroll.max_offset().x > if arrows { px(44.) } else { px(0.) };
+                if visible.replace(overflow) != overflow {
+                    window.request_animation_frame();
+                }
+            })
+    }
+}
+
+fn action_strip(left: Div, right: Div) -> Stateful<Div> {
+    div()
+        .id("grid-action-strip")
+        .flex()
+        .flex_nowrap()
+        .items_center()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .overflow_x_scroll()
+        .child(left)
+        .child(div().flex_1().min_w(px(8.)))
+        .child(right)
+}
+
+pub(super) struct TableTools {
+    pub leading: Div,
+    pub sql: Option<gpui_kit::component::button::Button>,
+}
+impl TableTools {
+    pub fn standalone(self, cx: &App) -> Div {
+        action_bar(self.leading, tool_group().children(self.sql), cx)
+    }
+    pub fn with_grid(self, grid: Entity<ResultsView>) -> impl IntoElement {
+        TableGrid { grid, tools: self }
+    }
+}
+
+// A table contributes its own controls without storing callbacks in the grid.
+// Keep the result entity as the view identity for focus, selection and redraws.
+struct TableGrid {
+    grid: Entity<ResultsView>,
+    tools: TableTools,
+}
+impl IntoElement for TableGrid {
+    type Element = ViewElement<Self>;
+    fn into_element(self) -> Self::Element {
+        ViewElement::new(self)
+    }
+}
+impl View for TableGrid {
+    fn entity_id(&self) -> Option<EntityId> {
+        Some(self.grid.entity_id())
+    }
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.grid.update(cx, |view, cx| {
+            view.render_grid(Some(self.tools), window, cx)
+        })
     }
 }
 
 impl Render for ResultsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_grid(None, window, cx)
+    }
+}
+impl ResultsView {
+    fn render_grid(
+        &mut self,
+        tools: Option<TableTools>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let grid = self.grid();
         let keyboard_focused = self.selection.is_none()
             && window.last_input_was_keyboard()
             && self.focus.is_focused(window);
-        let width = self
-            .columns
-            .iter()
-            .fold(ROW_NUMBER, |w, col| w + px(col.width));
+        let width = self.columns.iter().fold(self.row_number_width(), |w, col| {
+            w + px(col.width.max(MIN_COLUMN_WIDTH))
+        });
+        let row_height = if grid {
+            self.defaults.row_height()
+        } else {
+            RECORD_ROW
+        };
+        let row_count = self.page.rows.len();
+        let scroll_tail = if row_count == 0 {
+            0
+        } else {
+            self.dock.scroll_tail(row_height)
+        };
         let rows = uniform_list(
             "result-rows",
-            self.page.rows.len(),
-            cx.processor(|view, range: Range<usize>, _, cx| {
-                range.map(|row| view.row(row, cx)).collect()
+            row_count + scroll_tail,
+            cx.processor(move |view, range: Range<usize>, window, cx| {
+                // Compute once per list pass, including after horizontal scroll.
+                let visible = ColumnWindow::for_grid(view, window);
+                range
+                    .map(|row| {
+                        if row < row_count {
+                            view.row(row, &visible, cx)
+                        } else {
+                            div().h(row_height).into_any_element()
+                        }
+                    })
+                    .collect()
             }),
         )
         .track_scroll(&self.rows_scroll)
         .flex_1()
         .min_h_0()
         .w_full();
+        // A zero flex basis would collapse the scroll extent to the viewport.
+        // The body must keep the full width even when only a few cells are mounted.
         let body = pane()
-            .flex_1()
             .when(grid, |body| {
-                body.w(width)
+                body.flex_none()
+                    .w(width)
                     .min_w_full()
-                    .flex_shrink_0()
                     .child(self.header(cx))
             })
-            .when(!grid, |body| body.w_full())
-            .when(!self.page.rows.is_empty(), |body| body.child(rows));
-        pane()
-            .size_full()
-            .child(self.controls(cx))
+            .when(!grid, |body| body.flex_1().w_full())
+            .when(!self.page.rows.is_empty(), |body| body.child(rows))
+            .when(
+                self.page.rows.is_empty() && self.has_filters() && self.find.is_none(),
+                |body| {
+                    body.child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("No rows match the filters."),
+                    )
+                },
+            );
+        let main = pane()
+            .flex_1()
+            .relative()
+            .when(grid && self.find.is_none() && !self.bar.hidden, |body| {
+                body.child(self.clause_bar(window, cx))
+            })
             .children(
                 self.editing
                     .as_ref()
@@ -1324,12 +1917,51 @@ impl Render for ResultsView {
                             view.open_find(window, cx);
                         }
                     }))
+                    .on_action(cx.listener(|view, _: &Copy, window, cx| {
+                        if view.focus.is_focused(window) && view.editing.is_none() {
+                            view.copy(false, cx);
+                        } else {
+                            cx.propagate();
+                        }
+                    }))
+                    .on_action(cx.listener(|view, _: &EditGridCell, window, cx| {
+                        if let Some(cursor) = view.grid_shortcut_target(window)
+                            && !view.begin_inline(cursor, window, cx)
+                        {
+                            view.preview(window, cx);
+                        }
+                    }))
+                    .on_action(cx.listener(|view, _: &ShowGridRecord, window, cx| {
+                        if view.grid() && view.grid_shortcut_target(window).is_some() {
+                            view.show_cell_panel(Panel::Record, cx);
+                        }
+                    }))
+                    .on_action(cx.listener(|view, _: &ShowGridValue, window, cx| {
+                        if view.grid()
+                            && let Some(cursor) = view.grid_shortcut_target(window)
+                        {
+                            view.select(cursor, false, cx);
+                            view.show_cell_panel(Panel::Value, cx);
+                        }
+                    }))
                     .when(
                         self.owner
                             .table()
                             .is_some_and(|table| relational(table.engine)),
                         |grid| {
                             grid.key_context("DataStudioResults DataStudioTableGrid")
+                                .on_action(cx.listener(|view, _: &Paste, window, cx| {
+                                    if view.grid_shortcut_target(window).is_some() {
+                                        view.paste_cell(window, cx);
+                                    } else {
+                                        cx.propagate();
+                                    }
+                                }))
+                                .on_action(cx.listener(|view, _: &AddGridRow, window, cx| {
+                                    if view.focus.is_focused(window) {
+                                        view.add_grid_row(window, cx);
+                                    }
+                                }))
                                 .on_action(cx.listener(|view, _: &Undo, window, cx| {
                                     view.step_history(false, window, cx)
                                 }))
@@ -1352,8 +1984,8 @@ impl Render for ResultsView {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .bg(cx.theme().table)
-                    .font_family(cx.theme().mono_font_family.clone())
+                    .bg(self.grid_surface(cx))
+                    .text_color(cx.theme().table_head_foreground)
                     .text_size(px(13.))
                     .child(
                         div()
@@ -1377,18 +2009,32 @@ impl Render for ResultsView {
                             .border_color(cx.theme().ring)
                     })),
             )
+            .children(self.dock.overlay(|| self.pager(cx)));
+        pane()
+            .size_full()
+            .child(self.controls(tools, cx))
+            .children(self.copy_status.map(|status| {
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_size(px(12.))
+                    .child(Label::new(status))
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(main)
+                    .children(self.panel.filter(|_| grid).map(|p| self.inspector(p, cx))),
+            )
+            .children(
+                self.chart_column
+                    .filter(|i| *i < self.columns.len() && !self.page.rows.is_empty())
+                    .map(|i| self.line_chart(i, cx)),
+            )
     }
-}
-
-fn display_cache(page: &Page) -> Vec<OnceCell<Vec<SharedString>>> {
-    // Keep one page of cache slots. Format each visible grid row only on its first paint.
-    (0..page.rows.len()).map(|_| OnceCell::new()).collect()
-}
-
-fn format_row(row: &[Cell]) -> Vec<SharedString> {
-    row.iter()
-        .map(|cell| inline(cell_text(cell)).into())
-        .collect()
 }
 
 fn cell_text(cell: &Cell) -> &str {
@@ -1475,26 +2121,68 @@ mod tests {
     };
 
     #[test]
+    fn grid_defaults_keep_legacy_pages_and_bound_imported_values() {
+        use super::{GRID_ROW, GridDefaults, px};
+        let mut grid: GridDefaults = serde_json::from_str("{}").unwrap();
+        assert_eq!(grid.size(), PAGE_ROWS);
+        assert_eq!(grid.row_height(), GRID_ROW);
+        grid.page_size = 0;
+        assert_eq!(grid.size(), 1);
+        grid.limit = false;
+        assert_eq!(grid.size(), 1000);
+        grid.limit = true;
+        grid.page_size = u16::MAX;
+        grid.custom_font = true;
+        grid.font_size = u16::MAX;
+        grid.line_height = 1;
+        assert_eq!(grid.size(), 1000);
+        assert_eq!(grid.font(), px(22.));
+        assert_eq!(grid.leading(), px(24.));
+        assert_eq!(grid.row_height(), px(33.));
+    }
+
+    #[test]
+    fn toolbar_steps_reach_both_ends_and_overlap_in_small_panes() {
+        use super::{px, toolbar_step};
+        assert_eq!(toolbar_step(px(0.), px(100.), px(80.), true), px(-50.));
+        assert_eq!(toolbar_step(px(-50.), px(100.), px(80.), true), px(-80.));
+        assert_eq!(toolbar_step(px(-80.), px(100.), px(80.), false), px(-30.));
+        assert_eq!(toolbar_step(px(-30.), px(100.), px(80.), false), px(0.));
+        assert_eq!(toolbar_step(px(-30.), px(600.), px(0.), true), px(0.));
+    }
+
+    #[test]
+    fn narrow_table_toolbar_scrolls_without_wrapping_or_squeezing_groups() {
+        use gpui_kit::{FlexWrap, Overflow, Styled};
+        let mut group = super::tool_group();
+        assert_eq!(group.style().flex_shrink, Some(0.));
+        let mut strip = super::action_strip(group, super::tool_group());
+        assert_eq!(strip.style().flex_wrap, Some(FlexWrap::NoWrap));
+        assert_eq!(strip.style().overflow.x, Some(Overflow::Scroll));
+        assert_ne!(strip.style().overflow.y, Some(Overflow::Scroll));
+    }
+
+    #[test]
     fn grid_caches_visible_text_without_changing_raw_cells() {
-        use super::{display_cache, format_row};
+        use super::display_cache;
         let page = Page::from_rows(
             0,
             vec![vec![Some("a	b".into()), None], vec![Some("unseen".into())]],
         );
         let cache = display_cache(&page);
-        assert!(cache.iter().all(|row| row.get().is_none()));
-        let visible = cache[0].get_or_init(|| format_row(&page.rows[0]));
-        assert_eq!(visible[0].as_ref(), "a b");
-        assert_eq!(visible[1].as_ref(), "NULL");
+        assert!(cache.iter().all(|row| row.is_empty()));
+        let visible = |i| cache[0].text(&page.rows[0], i);
+        assert_eq!(visible(0).as_ref(), "a b");
+        assert_eq!(visible(1).as_ref(), "NULL");
         assert_eq!(page.rows[0][0].as_deref(), Some("a	b"));
-        assert!(cache[1].get().is_none());
-        assert!(display_cache(&page).iter().all(|row| row.get().is_none()));
+        assert!(cache[1].is_empty());
+        assert!(display_cache(&page).iter().all(|row| row.is_empty()));
     }
 
     #[test]
     #[ignore = "manual release timing, without painting or GPU timing"]
     fn time_grid_text_preparation() {
-        use super::{display_cache, format_row};
+        use super::display_cache;
         use crate::desktop::{demo::query::plan, profile::ProfileDraft};
         use std::{hint::black_box, time::Instant};
 
@@ -1512,8 +2200,8 @@ mod tests {
                 for index in first..first + visible {
                     let row = &page.rows[index];
                     if cached {
-                        for cell in cache[index].get_or_init(|| format_row(row)) {
-                            black_box(cell.clone());
+                        for column in 0..row.len() {
+                            black_box(cache[index].text(row, column));
                         }
                     } else {
                         for cell in row.iter() {

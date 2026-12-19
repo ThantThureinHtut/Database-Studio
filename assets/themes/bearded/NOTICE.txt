@@ -1,0 +1,16 @@
+Bearded Theme palette data — v10.1.0
+Project: BeardedBear and contributors
+Release: https://github.com/BeardedBear/bearded-theme/releases/tag/v10.1.0
+Published extension: https://marketplace.visualstudio.com/items?itemName=BeardedBear.beardedtheme
+
+The editable catalog.json is a DataStudio adaptation, created December 14, 2026
+from the 64 palette JSON files in the published v10.1.0 extension. It keeps the
+published theme names, filenames, editor colors and syntax rules used by
+DataStudio. The catalog data is available under GNU GPL version 3; see LICENSE.
+
+upstream-source.tar.gz contains the editable theme definitions, build scripts,
+and project metadata from the upstream v10.1.0 tag. The unabridged upstream
+source archive is https://codeload.github.com/BeardedBear/bearded-theme/tar.gz/refs/tags/v10.1.0
+(SHA-256 034536d3ac9e01ea58dbdadfbd78f12b88ab978a075d7c1a6f590e4359447224).
+The Marketplace build includes the OLED variant. The catalog takes its OLED
+palette from that release and includes the color data in editable form.

@@ -52,7 +52,7 @@ impl Action {
     }
 
     pub fn allowed_for(self, profile: &ProfileDraft) -> bool {
-        !profile.live
+        (!profile.live || self == Self::Relationships)
             && self.allowed(profile.engine, profile.is_read_only())
             && self.in_scope(profile.catalog_scope.includes_default())
     }
@@ -216,7 +216,7 @@ struct Select<'a> {
     limit: Option<u32>,
 }
 
-fn quote_pair(engine: Engine) -> (char, char) {
+pub(super) fn quote_pair(engine: Engine) -> (char, char) {
     match engine {
         Engine::SqlServer => ('[', ']'),
         Engine::Mysql => ('`', '`'),

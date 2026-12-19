@@ -3,12 +3,17 @@ use super::{
     *,
 };
 use crate::desktop::{
-    live_catalog::read::{MAX_ROWS, ReadIssue, ReadJob, ReadSession, StructureColumn},
-    workbench::{ResultsView, pane, toolbar},
+    chrome::{hover_hint, icon_button},
+    workbench::{results::actions::text_panel, select_button},
 };
-use gpui_kit::component::{Disableable, Selectable, button::ButtonVariants, label::Label};
+use crate::desktop::{
+    live_catalog::read::{MAX_ROWS, ReadIssue, ReadJob, ReadSession, StructureColumn},
+    workbench::{ResultsView, pane, results, table_modes},
+};
+use gpui_kit::component::{Disableable, button::ButtonVariants, label::Label};
 
 pub(super) struct ObjectTab {
+    database: Option<String>,
     object: Object,
     label: String,
     panel: ObjectPanel,
@@ -21,6 +26,7 @@ enum ObjectPanel {
 }
 
 struct TablePanel {
+    refresh: Option<Task<()>>,
     structure: bool,
     state: Snapshot,
 }
@@ -30,6 +36,7 @@ enum Snapshot {
     Ready {
         grid: Result<Entity<ResultsView>, ReadIssue>,
         columns: Vec<StructureColumn>,
+        ddl: Option<String>,
     },
     Failed(ReadIssue),
     Canceled,
@@ -83,8 +90,20 @@ impl WorkspaceProfile {
             .map(|tab| tab.label.as_str())
     }
 
+    pub(in crate::desktop::workbench::explorer) fn live_breadcrumb_object(
+        &self,
+    ) -> Option<(&Object, Option<NodeKind>)> {
+        let live = &self.explorer.live;
+        let tab = live.object_tab.as_ref()?;
+        let object = &tab.object;
+        Some((object, live.object_node(object, tab.database.as_deref())))
+    }
+
     pub(in crate::desktop::workbench) fn live_object_reference(&self) -> Option<String> {
         let tab = self.explorer.live.object_tab.as_ref()?;
+        if tab.database.is_some() {
+            return Some(tab.label.clone());
+        }
         Some(format!(
             "{}.{}",
             display_identifier(tab.object.namespace.clone()),
@@ -98,6 +117,7 @@ impl WorkspaceProfile {
 
     pub(in crate::desktop::workbench) fn mark_sqlite_file_changed(&mut self) {
         let live = &mut self.explorer.live;
+        self.explorer.details.clear();
         live.ready = false;
         live.credentials = None;
         live.issue = Some(Issue::FileChanged);
@@ -107,6 +127,7 @@ impl WorkspaceProfile {
         }) = &mut live.object_tab
         {
             live.object_request = live.object_request.wrapping_add(1);
+            table.refresh = None;
             table.state = Snapshot::Failed(ReadIssue::ChangedFile);
         }
         self.invalidate_query_results();
@@ -117,6 +138,7 @@ impl Workbench {
     pub(super) fn open_live_object(
         &mut self,
         index: usize,
+        database: Option<String>,
         object: Object,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -130,7 +152,7 @@ impl Workbench {
         if live
             .object_tab
             .as_ref()
-            .is_some_and(|tab| tab.object == object)
+            .is_some_and(|tab| tab.object == object && tab.database == database)
         {
             profile.object_open = true;
             return;
@@ -144,6 +166,7 @@ impl Workbench {
             let collection = object.clone();
             let viewer = cx.new(|cx| MongoBrowser::new(draft, auth, collection, window, cx));
             live.object_tab = Some(ObjectTab {
+                database: None,
                 label,
                 object,
                 panel: ObjectPanel::Mongo(viewer),
@@ -153,8 +176,20 @@ impl Workbench {
         }
         profile.object_open = true;
         live.object_tab = Some(ObjectTab {
-            label,
+            label: database.as_ref().map_or_else(
+                || label.clone(),
+                |db| {
+                    format!(
+                        "{} · {}.{}",
+                        display_identifier(db.clone()),
+                        display_identifier(object.namespace.clone()),
+                        label
+                    )
+                },
+            ),
+            database,
             panel: ObjectPanel::Table(TablePanel {
+                refresh: None,
                 structure: object.kind != Kind::Table && profile.draft.engine != Engine::Sqlite,
                 state: Snapshot::Canceled,
             }),
@@ -190,6 +225,7 @@ impl Workbench {
             let draft = profile.draft.clone();
             let viewer = cx.new(|cx| RedisBrowser::new(draft, auth, key, window, cx));
             live.object_tab = Some(ObjectTab {
+                database: None,
                 label: "Keys".to_owned(),
                 object: Object {
                     namespace: "DB 0".to_owned(),
@@ -202,6 +238,53 @@ impl Workbench {
         profile.object_open = true;
     }
 
+    fn toggle_refresh(&mut self, index: usize, window: &Window, cx: &mut Context<Self>) {
+        let Some(ObjectTab {
+            panel: ObjectPanel::Table(table),
+            ..
+        }) = &mut self.profiles[index].explorer.live.object_tab
+        else {
+            return;
+        };
+        if table.refresh.take().is_none() {
+            table.refresh = Some(cx.spawn_in(window, async move |view, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(30))
+                        .await;
+                    if view
+                        .update_in(cx, |view, window, cx| {
+                            if !window.is_window_active()
+                                || window.has_active_dialog(cx)
+                                || view.active != Some(index)
+                                || view.tab != Tab::Object
+                            {
+                                return;
+                            }
+                            let Some(ObjectTab {
+                                panel: ObjectPanel::Table(table),
+                                ..
+                            }) = &view.profiles[index].explorer.live.object_tab
+                            else {
+                                return;
+                            };
+                            if !table.structure
+                                && let Snapshot::Ready { grid: Ok(grid), .. } = &table.state
+                                && grid.read(cx).can_auto_refresh(window, cx)
+                            {
+                                view.read_live_object(index, window, cx);
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }));
+        }
+        cx.notify();
+    }
+
     fn read_live_object(&mut self, index: usize, window: &Window, cx: &mut Context<Self>) {
         let profile = &mut self.profiles[index];
         let Some(session) = profile.live_read_session() else {
@@ -209,6 +292,7 @@ impl Workbench {
         };
         let live = &mut profile.explorer.live;
         let Some(ObjectTab {
+            database,
             object,
             panel: ObjectPanel::Table(table),
             ..
@@ -216,15 +300,26 @@ impl Workbench {
         else {
             return;
         };
-        let job = ReadJob::table(profile.draft.clone(), session, object.clone());
+        let mut draft = profile.draft.clone();
+        if let Some(name) = database {
+            draft.set(Field::Database, name.clone());
+        }
+        let job = ReadJob::table(draft, session, object.clone());
         live.object_request = live.object_request.wrapping_add(1);
         let request = live.object_request;
         let generation = live.generation;
+        let previous = match &table.state {
+            Snapshot::Ready { grid: Ok(grid), .. } => Some(grid.clone()),
+            _ => None,
+        };
+        if job.is_err() {
+            table.refresh = None;
+        }
         table.state = match job {
             Err(issue) => Snapshot::Failed(issue),
             Ok(job) => Snapshot::Loading(cx.spawn_in(window, async move |view, cx| {
                 let result = job.finish().await;
-                let _ = view.update_in(cx, |view, _, cx| {
+                let _ = view.update_in(cx, |view, window, cx| {
                     let profile = &mut view.profiles[index];
                     let engine = profile.draft.engine;
                     let live = &mut profile.explorer.live;
@@ -243,13 +338,35 @@ impl Workbench {
                             let workbench = cx.entity().downgrade();
                             Snapshot::Ready {
                                 grid: snapshot.data.map(|data| {
-                                    cx.new(|cx| ResultsView::live(data, engine, workbench, cx))
+                                    let next = cx.new(|cx| {
+                                        let mut grid = ResultsView::live(
+                                            data,
+                                            engine,
+                                            workbench,
+                                            view.preferences.grid,
+                                            cx,
+                                        );
+                                        grid.set_structure_icons(&snapshot.columns);
+                                        grid
+                                    });
+                                    if let Some(old) = previous {
+                                        old.update(cx, |old, cx| {
+                                            next.update(cx, |grid, cx| {
+                                                grid.restore_view(old, window, cx)
+                                            })
+                                        });
+                                    }
+                                    next
                                 }),
                                 columns: snapshot.columns,
+                                ddl: snapshot.ddl,
                             }
                         }
                         Err(issue) => Snapshot::Failed(issue),
                     };
+                    if !matches!(table.state, Snapshot::Ready { grid: Ok(_), .. }) {
+                        table.refresh = None;
+                    }
                     if matches!(table.state, Snapshot::Failed(ReadIssue::ChangedFile)) {
                         profile.mark_sqlite_file_changed();
                     }
@@ -269,6 +386,7 @@ impl Workbench {
             && matches!(table.state, Snapshot::Loading(_))
         {
             live.object_request = live.object_request.wrapping_add(1);
+            table.refresh = None;
             table.state = Snapshot::Canceled;
             cx.notify();
         }
@@ -280,7 +398,8 @@ impl Workbench {
         cx: &Context<Self>,
     ) -> Option<Div> {
         let profile = &self.profiles[index];
-        let panel = &profile.explorer.live.object_tab.as_ref()?.panel;
+        let tab = profile.explorer.live.object_tab.as_ref()?;
+        let panel = &tab.panel;
         let table = match panel {
             ObjectPanel::Table(table) => table,
             ObjectPanel::Mongo(viewer) => return Some(pane().flex_1().child(viewer.clone())),
@@ -293,60 +412,97 @@ impl Workbench {
         } else {
             format!("Read only · Up to {MAX_ROWS} rows")
         };
-        let controls = toolbar(cx)
-            .border_b_1()
-            .min_h(px(40.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .p(px(2.))
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
-                    .children(
-                        [(false, "Data"), (true, "Structure")].map(|(structure, name)| {
-                            Button::new(("live-table-mode", structure as usize))
-                                .small()
-                                .w(px(78.))
-                                .h(px(26.))
-                                .label(name)
-                                .selected(structure == table.structure)
-                                .when(structure == table.structure, |button| button.primary())
-                                .when(structure != table.structure, |button| button.ghost())
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    if let Some(ObjectTab {
-                                        panel: ObjectPanel::Table(table),
-                                        ..
-                                    }) = &mut view.profiles[index].explorer.live.object_tab
-                                    {
-                                        table.structure = structure;
-                                        cx.notify();
-                                    }
-                                }))
-                        }),
-                    ),
-            )
-            .child(div().flex_1())
-            .child(Label::new(status).text_color(theme.muted_foreground))
-            .child(if loading {
-                Button::new("cancel-live-preview")
-                    .small()
-                    .outline()
-                    .label("Stop")
+        let sql = Some(select_button(
+            profile.draft.engine,
+            &tab.object.namespace,
+            &tab.object.name,
+            self.preferences,
+        ));
+        let preferences = self.preferences;
+        let leading =
+            results::tool_group()
+                .child(table_modes(
+                    table.structure,
+                    cx,
+                    |profile, structure| {
+                        if let Some(ObjectTab {
+                            panel: ObjectPanel::Table(table),
+                            ..
+                        }) = &mut profile.explorer.live.object_tab
+                        {
+                            table.structure = structure;
+                        }
+                    },
+                    index,
+                ))
+                .child(results::actions::divider(cx))
+                .when_some(
+                    match &table.state {
+                        Snapshot::Ready { ddl: Some(ddl), .. } => Some(ddl.clone()),
+                        _ => None,
+                    },
+                    |bar, ddl| {
+                        bar.child(
+                            hover_hint(
+                                Button::new("sqlite-ddl").small().ghost().label("DDL"),
+                                "Show stored definition",
+                                None,
+                            )
+                            .on_click(move |_, w, c| {
+                                text_panel(
+                                    "SQLite definition".into(),
+                                    preferences.sql_preview(ddl.clone(), c),
+                                    w,
+                                    c,
+                                )
+                            }),
+                        )
+                    },
+                )
+                .child(
+                    hover_hint(
+                        icon_button(
+                            "auto-refresh",
+                            IconName::Clock,
+                            "Auto refresh every 30 seconds",
+                        ),
+                        if table.refresh.is_some() {
+                            "Turn off auto refresh"
+                        } else {
+                            "Refresh every 30 seconds while idle"
+                        },
+                        None,
+                    )
+                    .size(px(22.))
+                    .toggled(table.refresh.is_some())
+                    .disabled(
+                        table.refresh.is_none()
+                            && !matches!(table.state, Snapshot::Ready { grid: Ok(_), .. }),
+                    )
+                    .on_click(cx.listener(move |view, _, w, c| view.toggle_refresh(index, w, c))),
+                )
+                .child(Label::new(status).text_color(theme.muted_foreground))
+                .child(if loading {
+                    hover_hint(
+                        icon_button("cancel-live-preview", IconName::Square, "Stop"),
+                        "Stop",
+                        None,
+                    )
+                    .size(px(22.))
                     .on_click(cx.listener(move |view, _, _, cx| view.stop_live_object(index, cx)))
-            } else {
-                Button::new("reload-live-preview")
-                    .small()
-                    .outline()
-                    .label("Refresh")
+                } else {
+                    hover_hint(
+                        icon_button("reload-live-preview", IconName::RefreshCw, "Refresh"),
+                        "Refresh",
+                        None,
+                    )
+                    .size(px(22.))
                     .disabled(!profile.can_read_live())
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.read_live_object(index, window, cx)
                     }))
-            });
+                });
+        let tools = results::TableTools { leading, sql };
         let content = match &table.state {
             Snapshot::Loading(_task) => pane().p_3().child(Label::new("Reading table data…")),
             Snapshot::Canceled => pane()
@@ -355,15 +511,51 @@ impl Workbench {
             Snapshot::Ready { columns, .. } if table.structure => {
                 pane().flex_1().child(structure_view(columns, cx))
             }
-            Snapshot::Ready { grid: Ok(grid), .. } => pane().flex_1().child(grid.clone()),
+            Snapshot::Ready { grid: Ok(grid), .. } => {
+                return Some(pane().flex_1().child(tools.with_grid(grid.clone())));
+            }
             Snapshot::Failed(issue)
             | Snapshot::Ready {
                 grid: Err(issue), ..
-            } => pane()
-                .p_3()
-                .child(Label::new(issue.message()).text_color(theme.danger)),
+            } => {
+                let message = issue.message();
+                let detail = format!(
+                    "{} · {}\n\n{message}\n\nCheck the connection and table permissions, then click Refresh to try again.",
+                    profile.draft.engine.name(),
+                    tab.label
+                );
+                pane().p_2().child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .rounded_md()
+                        .p_2()
+                        .bg(theme.danger.opacity(0.10))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Label::new(message).text_color(theme.danger)),
+                        )
+                        .child(
+                            Button::new("read-error-details")
+                                .ghost()
+                                .small()
+                                .label("Details")
+                                .on_click(move |_, w, c| {
+                                    text_panel(
+                                        "Table read failed".into(),
+                                        crate::desktop::dialog::Preview::text(detail.clone()),
+                                        w,
+                                        c,
+                                    )
+                                }),
+                        ),
+                )
+            }
         };
-        Some(pane().flex_1().child(controls).child(content))
+        Some(pane().flex_1().child(tools.standalone(cx)).child(content))
     }
 }
 

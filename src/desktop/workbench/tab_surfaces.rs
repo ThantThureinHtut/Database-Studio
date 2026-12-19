@@ -49,13 +49,14 @@ impl Render for DetachedTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let index = self.index;
         let tab = self.tab;
+        let host = self.host_window;
         let viewport = window.viewport_size();
         let (title, file_status, body, footer) = self.workbench.update(cx, |view, cx| {
             view.ensure_tab_data(index, tab, cx);
             let source = view.query_source(index, tab);
             let output = source
                 .and_then(|source| view.database_output(source, true, viewport, cx))
-                .map(|panel| (index, panel));
+                .map(|panel| (Some(index), panel));
             let profile = &view.profiles[index];
             (
                 profile.tab_title(tab),
@@ -65,10 +66,10 @@ impl Render for DetachedTab {
                 with_output(
                     view.tab_body(index, tab, false, cx),
                     output,
-                    view.output_dock.for_width(viewport.width),
+                    view.preferences.output_dock.for_width(viewport.width),
                     cx,
                 ),
-                source.and_then(|source| view.query_output_footer(source, true, cx)),
+                view.workspace_footer(Some(index), tab, Some(host), cx),
             )
         });
         pane()
@@ -77,14 +78,41 @@ impl Render for DetachedTab {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .on_action(cx.listener(|view, _: &super::QuickOpen, _, cx| {
-                let host = view.host_window;
-                let workbench = view.workbench.clone();
-                cx.defer(move |cx| {
-                    let _ = host.update(cx, |_, window, cx| {
-                        window.activate_window();
-                        workbench.update(cx, |view, cx| view.show_quick_open(window, cx));
+            .on_action(cx.listener(|view, _: &super::OpenPlugins, w, cx| {
+                super::workspace_controls::settings::open_plugins(view.workbench.clone(), w, cx);
+            }))
+            .on_action(
+                cx.listener(|view, _: &super::OpenWorkspaceSettings, window, cx| {
+                    view.workbench.update(cx, |workbench, cx| {
+                        workbench.open_workspace_settings(window, cx)
                     });
+                }),
+            )
+            .on_action(cx.listener(|view, _: &super::QuickOpen, _, cx| {
+                view.in_host(cx, Workbench::show_quick_open);
+            }))
+            .on_action(cx.listener(|view, _: &super::OpenDocumentation, _, cx| {
+                view.in_host(cx, |host, window, cx| {
+                    host.open_documentation(None, window, cx)
+                });
+            }))
+            .on_action(
+                cx.listener(move |view, _: &super::query::OpenQueryFile, _, cx| {
+                    view.in_host(cx, move |host, window, cx| {
+                        host.open_query_file(index, window, cx)
+                    });
+                }),
+            )
+            .on_action(cx.listener(move |view, _: &super::OpenAssistant, _, cx| {
+                view.in_host(cx, move |host, window, cx| {
+                    if host.active != Some(index) {
+                        window.show_toast(
+                            ToastMessage::info("Select this connection in the main window first."),
+                            cx,
+                        );
+                    } else if host.chat.is_none() {
+                        host.open_assistant(window, cx);
+                    }
                 });
             }))
             .on_action(cx.listener(move |view, _: &CloseDataTab, window, cx| {
@@ -108,17 +136,24 @@ impl Render for DetachedTab {
                     });
                 }),
             )
-            .on_action(
-                cx.listener(move |view, _: &super::query::ToggleDatabaseOutput, _, cx| {
-                    if tab.is_query() {
-                        view.workbench.update(cx, |workbench, cx| {
-                            if let Some(source) = workbench.query_source(index, tab) {
-                                workbench.toggle_database_output(source, cx);
-                            }
-                        });
-                    }
-                }),
-            )
+            .on_action(cx.listener(
+                move |view, _: &super::query::ToggleDatabaseOutput, window, cx| {
+                    view.workbench.update(cx, |workbench, cx| {
+                        if let Some(source) = workbench.query_source(index, tab)
+                            && workbench
+                                .query_document(source)
+                                .is_some_and(|draft| draft.has_output())
+                        {
+                            workbench.toggle_database_output(source, cx);
+                        } else {
+                            window.show_toast(
+                                ToastMessage::info("Run a query in this window to see output."),
+                                cx,
+                            );
+                        }
+                    });
+                },
+            ))
             .on_action(
                 cx.listener(move |view, _: &tab_menu::ShowTabPath, window, cx| {
                     view.workbench.update(cx, |workbench, cx| {
@@ -141,7 +176,7 @@ impl Render for DetachedTab {
                         .items_center()
                         .gap_1p5()
                         .child(file_status.style_filename(Label::new(title), cx))
-                        .children(file_status.dots(cx)),
+                        .children(file_status.problem_badge(cx)),
                 ),
             )
             .child(toolbar(cx).border_b_1().child(
@@ -150,18 +185,27 @@ impl Render for DetachedTab {
                 ),
             ))
             .child(body)
-            .children(footer.map(|footer| {
-                toolbar(cx)
-                    .border_t_1()
-                    .h(px(26.))
-                    .py_0()
-                    .justify_end()
-                    .child(footer)
-            }))
+            .child(footer)
     }
 }
 
 impl DetachedTab {
+    /// Defer until GPUI releases this window before updating the main window.
+    fn in_host(
+        &self,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
+    ) {
+        let host = self.host_window;
+        let workbench = self.workbench.clone();
+        cx.defer(move |cx| {
+            let _ = host.update(cx, |_, window, cx| {
+                window.activate_window();
+                workbench.update(cx, |view, cx| action(view, window, cx));
+            });
+        });
+    }
+
     fn finish(&mut self, dock: bool, window: &mut Window, cx: &mut Context<Self>) {
         let host_window = self.host_window;
         let workbench = self.workbench.clone();
@@ -313,22 +357,38 @@ impl Workbench {
     pub(super) fn workspace_surfaces(
         &self,
         index: usize,
+        width: Pixels,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        let viewport = window.viewport_size();
         let profile = &self.profiles[index];
         let main = if profile.tab_is_in_main(self.tab) {
             self.tab
         } else {
             profile.first_open_tab()
         };
+        let select_pane = |tab, secondary| {
+            cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                if event.button == MouseButton::Left {
+                    // Blank space in a split preview has no focusable child.
+                    if secondary != view.split_focus.contains_focused(window, cx) {
+                        if secondary {
+                            view.split_focus.focus(window, cx);
+                        } else {
+                            view.workspace_surface_focus.focus(window, cx);
+                        }
+                    }
+                    view.mark_workspace_item(index, tab);
+                    cx.notify();
+                }
+            })
+        };
         let main_tabs = self.main_tab_strip(index, window, cx);
         let Some(split) = profile.split.filter(|split| profile.tab_is_open(split.tab)) else {
-            return pane()
-                .flex_1()
-                .child(main_tabs)
-                .child(self.tab_body(index, main, false, cx));
+            return pane().flex_1().child(main_tabs).child(
+                self.tab_body(index, main, false, cx)
+                    .capture_any_mouse_down(select_pane(main, false)),
+            );
         };
         let duplicate = main == split.tab;
         let main_is_preview = duplicate && split.edit_in_split;
@@ -339,12 +399,12 @@ impl Workbench {
             axis,
         });
         let fraction = if axis == Axis::Horizontal {
-            let sidebar = if self.explorer_open && !super::narrow_shell(viewport.width) {
-                explorer_width(self.explorer_width, viewport.width) + EXPLORER_GAP
+            let sidebar = if self.explorer_open && !super::narrow_shell(width) {
+                explorer_width(self.explorer_width, width) + EXPLORER_GAP
             } else {
                 px(0.)
             };
-            let extent = viewport.width - INSET * 2. - sidebar - px(2.);
+            let extent = width - INSET * 2. - sidebar - px(2.);
             split_fraction(extent * split.fraction, extent)
         } else {
             split.fraction
@@ -369,6 +429,7 @@ impl Workbench {
             .child(
                 pane()
                     .id("main-editor-pane")
+                    .capture_any_mouse_down(select_pane(main, false))
                     .flex_shrink_0()
                     .overflow_hidden()
                     .map(|pane| match axis {
@@ -382,6 +443,7 @@ impl Workbench {
             .child(
                 pane()
                     .id("secondary-editor-pane")
+                    .capture_any_mouse_down(select_pane(split.tab, true))
                     .track_focus(&self.split_focus)
                     .tab_stop(false)
                     .flex_1()
@@ -563,6 +625,9 @@ impl Workbench {
                         if view.active == Some(index) && view.tab == tab {
                             view.tab = profile.first_open_tab();
                         }
+                        // The old editor's focus handle now belongs to the detached window.
+                        // Leave a mounted target for workspace shortcuts and help to return to.
+                        view.shell_focus.focus(window, cx);
                         cx.notify();
                     });
                     let _ = handle.update(cx, |_, window, cx| {

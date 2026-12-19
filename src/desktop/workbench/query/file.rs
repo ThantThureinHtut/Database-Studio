@@ -461,7 +461,8 @@ pub(super) fn linked_query_placeholder(
                 .flex_col()
                 .min_w_0()
                 .max_w(px(440.))
-                .items_start()
+                .items_center()
+                .text_center()
                 .gap_2()
                 .child(
                     Label::new(heading)
@@ -486,6 +487,7 @@ pub(super) fn linked_query_placeholder(
                     div()
                         .flex()
                         .flex_wrap()
+                        .justify_center()
                         .gap_2()
                         .child(
                             command("retry-linked-query", IconName::RotateCw, "Retry")
@@ -749,7 +751,7 @@ impl Workbench {
                         loaded.disk.name(),
                         "Reloading replaces the editor text with the version on disk.".into(),
                         Some("Unsaved edits to this query will be lost."),
-                        "Discard and Reload",
+                        "Discard",
                         window,
                         cx,
                     )))
@@ -811,9 +813,10 @@ impl Workbench {
                 draft.file.bind_disk(loaded.disk);
                 if changed {
                     draft.invalidate();
-                    draft.syntax_error = false;
+                    draft.problem = None;
                     draft.file.edited();
                     draft.editor.update(cx, |editor, cx| {
+                        editor.clear_diagnostic_popover(cx);
                         editor.set_value(loaded.text, window, cx);
                         let focus = editor.focus_handle(cx);
                         if focus.contains_focused(window, cx) {

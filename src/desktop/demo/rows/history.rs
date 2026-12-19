@@ -212,6 +212,13 @@ struct SavedUncertain {
 }
 
 impl Rows {
+    pub fn can_step(&self, redo: bool) -> bool {
+        if redo {
+            !self.history.future.is_empty()
+        } else {
+            !self.history.past.is_empty()
+        }
+    }
     pub fn step_history(&mut self, target: &Target, redo: bool) -> Result<(), Issue> {
         self.check_history_target(target)?;
         let current = Frame::capture(self);

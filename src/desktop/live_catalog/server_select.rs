@@ -1,6 +1,9 @@
 use super::read::ReadIssue;
 use crate::desktop::profile::Engine;
 
+pub(in crate::desktop) mod mutation;
+pub(in crate::desktop) mod preview;
+
 const MAX_SQL_BYTES: usize = 4096;
 const MAX_FIELDS: usize = 128;
 
@@ -122,6 +125,7 @@ impl SelectPlan {
     }
 }
 
+#[derive(Clone)]
 enum Token<'a> {
     Word(&'a str),
     Identifier(String),
@@ -171,6 +175,7 @@ impl Parser<'_> {
         let length_ok = match self.engine {
             Engine::Postgres => name.len() <= 63,
             Engine::Mysql => name.chars().count() <= 64 && name.chars().all(|c| c.len_utf16() == 1),
+            Engine::Sqlite => name.len() <= 256,
             Engine::SqlServer => name.encode_utf16().count() <= 128,
             _ => false,
         };
@@ -214,6 +219,15 @@ impl Parser<'_> {
         let Some(Token::Comparison(comparison)) = self.tokens.next() else {
             return Err(ReadIssue::Unsupported);
         };
+        let value = self.literal()?;
+        Ok(Predicate {
+            column,
+            comparison,
+            value,
+        })
+    }
+
+    fn literal(&mut self) -> Result<Literal, ReadIssue> {
         let value = if let Some(Token::Text(text)) =
             self.tokens.next_if(|token| matches!(token, Token::Text(_)))
         {
@@ -224,11 +238,7 @@ impl Parser<'_> {
             let signed = if negative { -magnitude } else { magnitude };
             Literal::Integer(i64::try_from(signed).map_err(|_| ReadIssue::Unsupported)?)
         };
-        Ok(Predicate {
-            column,
-            comparison,
-            value,
-        })
+        Ok(value)
     }
 }
 
@@ -315,7 +325,16 @@ fn plain_identifier(word: &str) -> bool {
         .any(|keyword| word.eq_ignore_ascii_case(keyword))
 }
 
-fn tokenize(engine: Engine, mut source: &str) -> Result<Vec<Token<'_>>, ReadIssue> {
+fn tokenize(engine: Engine, source: &str) -> Result<Vec<Token<'_>>, ReadIssue> {
+    tokenize_at(engine, source, |_| {})
+}
+
+fn tokenize_at(
+    engine: Engine,
+    mut source: &str,
+    mut start: impl FnMut(usize),
+) -> Result<Vec<Token<'_>>, ReadIssue> {
+    let length = source.len();
     let mut tokens = Vec::new();
     loop {
         source = source.trim_start_matches([' ', '\t', '\r', '\n']);
@@ -327,11 +346,12 @@ fn tokenize(engine: Engine, mut source: &str) -> Result<Vec<Token<'_>>, ReadIssu
             continue;
         }
 
+        start(length - source.len());
         let delimiter = match (engine, first) {
             (_, b'\'') => Some('\''),
-            (Engine::Postgres, b'"') => Some('"'),
-            (Engine::Mysql, b'`') => Some('`'),
-            (Engine::SqlServer, b'[') => Some(']'),
+            (Engine::Postgres | Engine::Sqlite, b'"') => Some('"'),
+            (Engine::Mysql | Engine::Sqlite, b'`') => Some('`'),
+            (Engine::SqlServer | Engine::Sqlite, b'[') => Some(']'),
             _ => None,
         };
         if let Some(delimiter) = delimiter {
@@ -346,7 +366,7 @@ fn tokenize(engine: Engine, mut source: &str) -> Result<Vec<Token<'_>>, ReadIssu
         } else if let Some((comparison, rest)) = comparison_token(source) {
             tokens.push(Token::Comparison(comparison));
             source = rest;
-        } else if b"(),.;*-".contains(&first) {
+        } else if b"(),.;*-+/%|".contains(&first) {
             tokens.push(Token::Symbol(char::from(first)));
             source = &source[1..];
         } else {

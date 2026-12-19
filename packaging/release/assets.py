@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Validate the release version and assemble the six native download files."""
+"""Validate the release version and assemble the native download files."""
 import argparse
 import json
 from pathlib import Path
 import re
 import shutil
 import sys
+import zipfile
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "desktop"))
@@ -14,7 +15,7 @@ import candidate
 SUFFIXES = {
     "macos-arm64": ["macos-arm64.dmg"],
     "macos-x86_64": ["macos-x86_64.dmg"],
-    "windows-x64": ["windows-x64-setup.exe", "windows-x64.exe"],
+    "windows-x64": ["windows-x64-setup.exe", "windows-x64-portable.zip", "windows-x64.exe"],
     "ubuntu-amd64": ["linux-x86_64.AppImage", "ubuntu-amd64.deb"],
 }
 CORE = r"(?:0|[1-9][0-9]*)"
@@ -63,6 +64,17 @@ def finish_platform(directory, version, platform):
     (directory / "SHA256SUMS").write_bytes(checksums(directory, names).encode("ascii"))
 
 
+def check_windows_portables(directory, version):
+    standalone = directory / f"DataStudio-{version}-windows-x64.exe"
+    portable = directory / f"DataStudio-{version}-windows-x64-portable.zip"
+    entry = "DataStudio/DataStudio.exe"
+    with zipfile.ZipFile(portable) as archive:
+        if (archive.namelist().count(entry) != 1
+                or archive.getinfo(entry).file_size != standalone.stat().st_size
+                or candidate.sha256(zipfile.Path(archive, entry)) != candidate.sha256(standalone)):
+            raise ValueError("The standalone Windows executable differs from the portable ZIP")
+
+
 def assemble(source, destination, version):
     expected = {"release-" + p for p in SUFFIXES}
     if {p.name for p in source.iterdir()} != expected:
@@ -76,6 +88,8 @@ def assemble(source, destination, version):
         checked_inputs(folder, names | {"SHA256SUMS"})
         if (folder / "SHA256SUMS").read_bytes() != checksums(folder, names).encode("ascii"):
             raise ValueError("Native checksums differ for " + platform)
+        if platform == "windows-x64":
+            check_windows_portables(folder, version)
         all_names.update(names)
     destination.mkdir(parents=True, exist_ok=False)
     for platform in SUFFIXES:

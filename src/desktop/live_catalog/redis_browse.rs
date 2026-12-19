@@ -61,10 +61,7 @@ pub(super) fn check_scan_target(draft: &ProfileDraft) -> Result<(), ReadIssue> {
     Ok(())
 }
 
-fn unsafe_control(character: char) -> bool {
-    character.is_control()
-        || matches!(character, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-}
+use super::unsafe_control;
 
 fn supported_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= MAX_NAME_BYTES && !name.chars().any(unsafe_control)

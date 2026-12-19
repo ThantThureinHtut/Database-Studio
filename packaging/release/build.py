@@ -56,18 +56,27 @@ def build_windows(archive, output, version, digest, work, qa):
     with zipfile.ZipFile(archive) as source:
         source.extractall(work)
     payload = work / "DataStudio"
-    portable = output / f"DataStudio-{version}-windows-x64.exe"
-    shutil.copyfile(payload / "DataStudio.exe", portable)
-    candidate.verify_pe(portable)
-    check_file(portable, digest)
-    run(sys.executable, ROOT / "tests/desktop-startup.py", qa, "--executable", portable)
+    portable = output / f"DataStudio-{version}-windows-x64-portable.zip"
+    shutil.copyfile(archive, portable)
+    check_file(portable, candidate.sha256(archive))
+    executable = payload / "DataStudio.exe"
+    candidate.verify_pe(executable)
+    check_file(executable, digest)
+    run(sys.executable, ROOT / "tests/desktop-startup.py", qa, "--executable", executable)
+    # The 0.1.1 preview updater requires this exact filename alongside Setup.
+    # Launch it on its own, without the ZIP's optional theme files.
+    standalone = output / f"DataStudio-{version}-windows-x64.exe"
+    shutil.copyfile(executable, standalone)
+    check_file(standalone, digest)
+    run(sys.executable, ROOT / "tests/desktop-startup.py", qa, "--executable", standalone)
     core = version.partition("+")[0].partition("-")[0]
     iscc = Path(os.environ["ProgramFiles(x86)"]) / "Inno Setup 6/ISCC.exe"
     run(iscc, "/DPayloadDir=" + str(payload), "/DReleaseVersion=" + version,
         "/DFileVersion=" + core + ".0", "/O" + str(output), ROOT / "packaging/windows/DataStudio.iss")
     installer = output / f"DataStudio-{version}-windows-x64-setup.exe"
     run("pwsh", "-NoProfile", "-File", ROOT / "tests/windows-setup.ps1",
-        "-Installer", installer, "-ExecutableHash", digest, "-ExpectedVersion", version)
+        "-Installer", installer, "-ExecutableHash", digest, "-ExpectedVersion", version,
+        "-ThemeCatalogHash", candidate.sha256(payload / "themes/bearded/catalog.json"))
 
 
 def build_linux(output, version, digest, work, qa):

@@ -158,7 +158,7 @@ impl ConnectionEditor {
         div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(px(12.))
             .child(
                 div()
                     .flex()
@@ -167,13 +167,14 @@ impl ConnectionEditor {
                     .child(
                         div().flex_1().min_w_0().child(
                             Input::new(&self.catalog.search)
+                                .h(px(super::CONTROL_HEIGHT))
                                 .aria_label("Filter catalog")
                                 .bg(cx.theme().secondary),
                         ),
                     )
                     .child(catalog_button(
-                        Button::new("clear-catalog-filter")
-                            .small()
+                        crate::desktop::dialog::action_button("clear-catalog-filter")
+                            .outline()
                             .label("Clear")
                             .accessibility_label("Clear catalog filter"),
                         searching,
@@ -213,6 +214,8 @@ impl ConnectionEditor {
                 div()
                     .flex()
                     .flex_col()
+                    .rounded(px(6.))
+                    .overflow_hidden()
                     .border_1()
                     .border_color(cx.theme().border)
                     .children(matching.is_empty().then(|| {

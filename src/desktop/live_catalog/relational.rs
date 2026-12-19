@@ -179,13 +179,45 @@ pub(super) async fn sqlite(draft: &ProfileDraft) -> Result<Catalog, Issue> {
     .fetch_all(&mut connection)
     .await
     .map_err(sql_issue)?;
-    identity.verify_path(path).await?;
     let mut catalog = Catalog {
         sqlite_identity: Some(identity),
+        has_server_groups: true,
+        schemas: vec!["main".into()],
         ..Catalog::default()
     };
     append(&mut catalog, rows, false);
+    catalog.server_limited = sqlite_engine_names(&mut connection, &mut catalog)
+        .await
+        .is_err();
+    identity.verify_path(path).await?;
     Ok(catalog)
+}
+
+// Direct PRAGMAs only enumerate names on the verified reader. A table with
+// the same name as a pragma table-valued function cannot shadow this lookup.
+async fn sqlite_engine_names(
+    connection: &mut SqliteConnection,
+    catalog: &mut Catalog,
+) -> Result<(), sqlx::Error> {
+    use futures_util::TryStreamExt;
+    use sqlx::Row;
+    let mut remaining = super::MAX_OBJECTS;
+    for (statement, kind) in [
+        ("PRAGMA collation_list", Kind::Collation),
+        ("PRAGMA module_list", Kind::Module),
+        ("PRAGMA function_list", Kind::Routine),
+    ] {
+        let mut rows = sqlx::query(statement).fetch(&mut *connection);
+        while let Some(row) = rows.try_next().await? {
+            if remaining == 0 {
+                catalog.limited = true;
+                return Ok(());
+            }
+            remaining -= 1;
+            catalog.push(true, String::new(), kind, row.try_get("name")?);
+        }
+    }
+    Ok(())
 }
 
 pub(super) async fn connect_postgres(
@@ -255,6 +287,10 @@ pub(super) async fn postgres(
         ..Catalog::default()
     };
     append(&mut catalog, rows, false);
+    catalog.databases = sqlx::query_scalar("SELECT datname::text FROM pg_catalog.pg_database WHERE datallowconn AND NOT datistemplate AND pg_catalog.has_database_privilege(oid, 'CONNECT') ORDER BY datname LIMIT 1000")
+        .fetch_all(&mut connection).await.unwrap_or_default();
+    catalog.schemas = sqlx::query_scalar("SELECT nspname::text FROM pg_catalog.pg_namespace WHERE nspname <> 'information_schema' AND left(nspname::text,3) <> 'pg_' AND pg_catalog.has_schema_privilege(oid,'USAGE') ORDER BY nspname LIMIT 1000")
+        .fetch_all(&mut connection).await.unwrap_or_default();
     let server = sqlx::query_as::<_, MetadataRow>(
         "SELECT ''::text, kind, object_name FROM (
              SELECT 'role' AS kind, rolname::text AS object_name FROM pg_catalog.pg_roles
@@ -321,6 +357,13 @@ pub(super) async fn mysql(
         ..Catalog::default()
     };
     append(&mut catalog, rows, false);
+    catalog.databases = sqlx::query_scalar(
+        "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA ORDER BY SCHEMA_NAME LIMIT 1000",
+    )
+    .fetch_all(&mut connection)
+    .await
+    .unwrap_or_default();
+    catalog.schemas.push(name.to_owned());
     let server = sqlx::query_as::<_, MetadataRow>(
         "SELECT '', 'login', CONCAT(User, '@', Host) FROM mysql.user ORDER BY User, Host LIMIT 1001"
     ).fetch_all(&mut connection).await;
@@ -357,9 +400,26 @@ pub(super) async fn connect_sql_server(
         .map_err(tds_issue)
 }
 
+// SQL Server has thousands of built-in collations. Bound this dictionary
+// separately so it cannot displace users' objects or server principals.
+const MAX_COLLATIONS: usize = 8192;
+
+fn add_collation(catalog: &mut Catalog, name: &str) {
+    if catalog.collations.len() >= MAX_COLLATIONS
+        || name.is_empty()
+        || name.len() > super::MAX_NAME_BYTES
+        || name.chars().any(super::unsafe_control)
+    {
+        catalog.server_limited = true;
+    } else {
+        catalog.collations.push(name.to_owned());
+    }
+}
+
 pub(super) async fn sql_server(
     draft: &ProfileDraft,
     credentials: &Credentials,
+    primary: bool,
 ) -> Result<Catalog, Issue> {
     let mut connection = connect_sql_server(draft, credentials).await?;
     let rows = connection.simple_query(
@@ -372,7 +432,7 @@ pub(super) async fn sql_server(
              FROM sys.objects o JOIN sys.schemas s ON o.schema_id = s.schema_id
              WHERE o.is_ms_shipped = 0 AND o.type IN ('U','ET','V','SO','P','PC','FN','IF','TF','FS','FT')
              UNION ALL SELECT '', 'filegroup', name FROM sys.filegroups
-             UNION ALL SELECT '', 'assembly', name FROM sys.assemblies WHERE is_user_defined = 1
+             UNION ALL SELECT '', 'assembly', name FROM sys.assemblies
              UNION ALL SELECT '', 'database principal', name FROM sys.database_principals
          ) metadata ORDER BY namespace, kind, object_name"
     ).await.map_err(tds_issue)?.into_first_result().await.map_err(tds_issue)?;
@@ -385,12 +445,68 @@ pub(super) async fn sql_server(
         rows.iter().filter_map(tds_row).collect(),
         false,
     );
+    let schemas = "SELECT TOP (1000) name, CASE WHEN name IN ('sys','INFORMATION_SCHEMA')
+                     OR schema_id BETWEEN 16384 AND 16399 THEN 1 ELSE 0 END
+                     FROM sys.schemas ORDER BY name";
+    if let Ok(stream) = connection.simple_query(schemas).await
+        && let Ok(rows) = stream.into_first_result().await
+    {
+        for row in &rows {
+            let Some(name) = row.get::<&str, _>(0) else {
+                continue;
+            };
+            if name.is_empty()
+                || name.len() > super::MAX_NAME_BYTES
+                || name.chars().any(super::unsafe_control)
+            {
+                continue;
+            }
+            if row.get::<i32, _>(1) == Some(0) {
+                catalog.schemas.push(name.to_owned());
+            } else {
+                catalog.display_only_schemas.push(name.to_owned());
+            }
+        }
+    }
+    if !primary {
+        return Ok(catalog);
+    }
+    let databases = "SELECT TOP (1000) name FROM sys.databases WHERE state = 0 AND HAS_DBACCESS(name) = 1 ORDER BY name";
+    if let Ok(stream) = connection.simple_query(databases).await
+        && let Ok(rows) = stream.into_first_result().await
+    {
+        catalog.databases.extend(
+            rows.iter()
+                .filter_map(|r| r.get::<&str, _>(0).map(str::to_owned)),
+        );
+    }
+    let collations = format!(
+        "SELECT TOP ({}) name FROM sys.fn_helpcollations() ORDER BY name",
+        MAX_COLLATIONS + 1
+    );
+    if let Ok(stream) = connection.simple_query(collations).await
+        && let Ok(rows) = stream.into_first_result().await
+    {
+        for name in rows.iter().filter_map(|r| r.get::<&str, _>(0)) {
+            add_collation(&mut catalog, name);
+        }
+    } else {
+        catalog.server_limited = true;
+    }
+    // Never collect login names, commands or connection details for this view.
+    if let Ok(stream) = connection
+        .simple_query("SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE is_user_process = 1")
+        .await
+        && let Ok(rows) = stream.into_first_result().await
+    {
+        catalog.user_sessions = rows.first().and_then(|r| r.get::<i32, _>(0));
+    }
     let server = async {
         connection.simple_query(
             "SELECT TOP (1001) '', kind, object_name FROM (
                  SELECT CASE WHEN type = 'R' THEN 'role' ELSE 'login' END AS kind, name AS object_name
-                 FROM sys.server_principals WHERE type IN ('S','U','G','E','X','R')
-                 UNION ALL SELECT 'linked server', name FROM sys.servers WHERE is_linked = 1
+                 FROM sys.server_principals
+                 UNION ALL SELECT 'linked server', name FROM sys.servers
              ) metadata ORDER BY kind, object_name"
         ).await?.into_first_result().await
     }.await;
@@ -418,6 +534,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn collation_dictionary_is_bounded_without_crowding_out_principals() {
+        let mut catalog = Catalog::default();
+        for _ in 0..MAX_COLLATIONS {
+            add_collation(&mut catalog, "Latin1_General_CI_AS");
+        }
+        assert!(!catalog.server_limited);
+        add_collation(&mut catalog, "overflow");
+        assert_eq!(catalog.collations.len(), MAX_COLLATIONS);
+        assert!(catalog.server_limited);
+        append(
+            &mut catalog,
+            vec![(String::new(), "role".into(), "public".into())],
+            true,
+        );
+        assert_eq!(catalog.server[0].kind, Kind::Role);
+        assert!(!catalog.limited);
+    }
+
+    #[test]
     fn mysql_login_database_and_permissions_are_distinct() {
         assert_eq!(mysql_issue(1045), Issue::Authentication);
         assert_eq!(mysql_issue(1049), Issue::DatabaseNotFound);
@@ -434,7 +569,7 @@ mod tests {
             synthetic_private_text,
         )));
         let tls = tds_issue(tiberius::error::Error::Tls(synthetic_private_text.into()));
-        assert_eq!(network, Issue::Network);
+        assert_eq!(network, Issue::ConnectionRefused);
         assert_eq!(tls, Issue::Tls);
         assert!(!network.message().contains(synthetic_private_text));
         assert!(!tls.message().contains(synthetic_private_text));

@@ -13,7 +13,7 @@ use crate::desktop::toast::{ToastMessage, ToastWindowExt};
 use gpui_kit::{
     component::{
         ActiveTheme, WindowExt,
-        button::{Button, ButtonVariants},
+        button::ButtonVariants,
         input::{Input, InputState},
     },
     *,
@@ -48,7 +48,6 @@ pub(super) struct Entry {
     pub folder: bool,
     pub focus: FocusHandle,
     pub expander_focus: FocusHandle,
-    pub menu_focus: FocusHandle,
     pub expanded: bool,
     pub open: bool,
     pub draft: Option<QueryDraft>,
@@ -131,7 +130,6 @@ impl QueryFiles {
                 folder,
                 focus: cx.focus_handle(),
                 expander_focus: cx.focus_handle(),
-                menu_focus: cx.focus_handle(),
                 expanded: false,
                 open: false,
                 draft: None,
@@ -603,7 +601,7 @@ impl Workbench {
         let owner = cx.weak_entity();
         let error = cx.new(|_| None::<&'static str>);
         let field_focus = input.clone();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        crate::desktop::dialog::open(window, cx, move |dialog, _, cx| {
             let input = input.clone();
             let field = input.clone();
             let error = error.clone();
@@ -631,7 +629,7 @@ impl Workbench {
             let click = apply.clone();
             dialog
                 .centered()
-                .w(px(390.))
+                .width(px(320.))
                 .title(title)
                 .child(Input::new(&field).aria_label(label))
                 .child(
@@ -644,17 +642,14 @@ impl Workbench {
                     false
                 })
                 .footer(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .gap_2()
+                    crate::desktop::dialog::actions()
                         .child(
-                            Button::new("cancel-query-create")
+                            crate::desktop::dialog::action_button("cancel-query-create")
                                 .label("Cancel")
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
                         .child(
-                            Button::new("create-query-entry")
+                            crate::desktop::dialog::action_button("create-query-entry")
                                 .label(button)
                                 .primary()
                                 .on_click(move |_, window, cx| click(window, cx)),
@@ -733,6 +728,9 @@ impl Workbench {
                         let provisioned = profile.folder.is_none();
                         profile.folder.get_or_insert(workspace);
                         let id = profile.query_files.register(path, parent, folder, cx);
+                        // The directory scan runs later. Insert the new row now so
+                        // keyboard focus resolves to it instead of the first profile.
+                        profile.query_files.place_in_folder(id, parent);
                         if let Some(parent) = parent.and_then(|id| profile.query_files.entries.get_mut(&id)) {
                             parent.expanded = true;
                         }
@@ -740,6 +738,9 @@ impl Workbench {
                             view.install_query_file(index, id, engine, query::LoadedQuery { disk, text: String::new() }, window, cx);
                         }
                         view.reveal_query_entry(index, id);
+                        if folder && view.explorer_open {
+                            view.focus_explorer_selection(window, cx);
+                        }
                         if provisioned {
                             view.persist_session(window, cx);
                         }
