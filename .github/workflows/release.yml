@@ -2,7 +2,9 @@ name: Release packages
 
 "on":
   push:
+    branches: [main]
     tags: ['v*']
+    paths: ['Cargo.toml']
   # Build all packages and check the same gates, without creating a release.
   workflow_dispatch:
 
@@ -15,6 +17,7 @@ concurrency:
 
 jobs:
   version:
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -22,22 +25,25 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          fetch-depth: 0
           persist-credentials: false
       - run: python3 tests/release-assets.py
       - id: version
-        name: Check the tag against the locked Cargo version
+        name: Select an explicit version bump, release tag or manual test build
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
-          args=()
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then args=(--tag "$GITHUB_REF_NAME"); fi
-          version=$(python3 packaging/release/assets.py version "${args[@]}")
+          version=$(python3 packaging/release/plan.py)
           echo "version=$version" >> "$GITHUB_OUTPUT"
   native:
     needs: version
+    if: needs.version.outputs.version != ''
     uses: ./.github/workflows/native-check.yml
     with:
       build_release: true
   database:
     needs: version
+    if: needs.version.outputs.version != ''
     uses: ./.github/workflows/database-security.yml
   assemble:
     needs: [version, native, database]
@@ -69,7 +75,10 @@ jobs:
     concurrency:
       group: datastudio-public-release
       queue: max
-    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    if: >-
+      github.event_name == 'push' && !github.event.deleted &&
+      (github.ref == 'refs/heads/main' || github.ref_type == 'tag') &&
+      needs.version.outputs.version != ''
     needs: [version, assemble]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -79,10 +88,12 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - name: Publish after verifying the complete release draft
+      - name: Tag the verified commit, create the draft and publish verified packages
         env:
           GH_TOKEN: ${{ github.token }}
+          BEFORE_SHA: ${{ github.event.before }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           gh run download "$GITHUB_RUN_ID" --name "DataStudio-$VERSION-verified" --dir target/distribution

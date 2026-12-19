@@ -13,10 +13,96 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packaging/release"))
 import assets
 import build
+import plan
 import publish
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_event_selection_and_version_precedence(self):
+        env = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF_TYPE": "branch",
+               "GITHUB_REF_NAME": "main", "BEFORE_SHA": "e" * 40}
+        with patch.object(plan, "cargo_version", return_value="1.0.0"), \
+                patch.object(plan, "main_bump", return_value=False):
+            self.assertEqual(plan.select_version(env), "")
+            self.assertEqual(plan.select_version({**env, "GITHUB_EVENT_NAME": "workflow_dispatch"}), "1.0.0")
+            for change in ({"GITHUB_EVENT_NAME": "pull_request"}, {"GITHUB_REF_NAME": "other"}):
+                with self.assertRaises(ValueError):
+                    plan.select_version({**env, **change})
+        with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "workflow_dispatch"}), \
+                patch.object(publish, "github_write") as write:
+            with self.assertRaisesRegex(ValueError, "push"):
+                publish.publish(None)
+            write.assert_not_called()
+        ordered = ["0.9.0", "1.0.0-1", "1.0.0-preview.2", "1.0.0-preview.10", "1.0.0", "1.0.1"]
+        self.assertEqual(sorted(reversed(ordered), key=plan.precedence), ordered)
+
+    @unittest.skipIf(sys.version_info < (3, 11), "The release runner uses Python 3.11+")
+    def test_main_release_requires_increase_matching_lock_and_new_notes(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(assets.candidate, "ROOT", Path(temp)), \
+                patch.object(assets.candidate, "output") as output:
+            before = "e" * 40
+            version = "1.0.0-preview.2"
+            previous = '[package]\nname="datastudio"\nversion="1.0.0-preview.1"'
+            path = "docs/releases/" + version + ".md"
+            output.side_effect = lambda *args: previous if args[1] == "show" else path
+            self.assertFalse(plan.main_bump(before, "1.0.0-preview.1"))
+            self.assertFalse(plan.main_bump(before, "0.1.0"))
+            with self.assertRaisesRegex(ValueError, "Add docs"):
+                plan.main_bump(before, version)
+            notes = Path(temp) / path
+            notes.parent.mkdir(parents=True)
+            notes.write_text("Notes")
+            lock = Path(temp) / "Cargo.lock"
+            lock.write_text(previous.replace("[package]", "[[package]]"))
+            with self.assertRaisesRegex(ValueError, "locked"):
+                plan.main_bump(before, version)
+            lock.write_text(lock.read_text().replace("preview.1", "preview.2"))
+            self.assertTrue(plan.main_bump(before, version))
+            output.side_effect = [previous, ""]
+            with self.assertRaisesRegex(ValueError, "Add docs"):
+                plan.main_bump(before, version)
+
+    def test_json_writes_are_bounded_and_errors_exclude_secrets(self):
+        with patch.dict(os.environ, {"GH_TOKEN": "fixture-secret"}), patch.object(publish, "HTTPSConnection") as https:
+            connection = https.return_value
+            response = connection.getresponse.return_value
+            response.getheader.return_value = "FA:C0:1234"
+            fields = {"draft": True, "body": "notes"}
+            endpoint = "repos/owner/project/releases"
+            for status in (301, 403, 422, 503):
+                response.status = status
+                response.read.return_value = b"fixture-secret"
+                with self.assertRaisesRegex(ValueError, f"HTTP {status}") as raised:
+                    publish.github_write("POST", endpoint, fields)
+                self.assertNotIn("fixture-secret", str(raised.exception))
+                self.assertIn("FA:C0:1234", str(raised.exception))
+            response.read.assert_not_called()
+            response.status = 201
+            response.read.return_value = b" " * (1024 * 1024 + 1)
+            with self.assertRaisesRegex(ValueError, "size"):
+                publish.github_write("POST", endpoint, fields)
+            response.read.return_value = b'{"id": 12}'
+            for method, status in (("POST", 201), ("PATCH", 200)):
+                response.status = status
+                self.assertEqual(publish.github_write(method, endpoint, fields), {"id": 12})
+                https.assert_called_with("api.github.com", timeout=60)
+                self.assertEqual(connection.request.call_args.args, (method, "/" + endpoint))
+                self.assertEqual(json.loads(connection.request.call_args.kwargs["body"]), fields)
+            self.assertEqual(connection.close.call_count, 7)
+
+    def test_automatic_tag_is_create_only(self):
+        with patch.object(assets.candidate, "output") as output, patch.object(publish, "github_write") as write:
+            sha = "a" * 40
+            tag = "v1.0.0"
+            name = "refs/tags/" + tag
+            output.return_value = json.dumps([{"ref": name + "-other"}])
+            write.return_value = {"ref": name, "object": {"sha": sha}}
+            publish.ensure_tag("owner/repo", tag, sha)
+            write.assert_called_once_with("POST", "repos/owner/repo/git/refs", {"ref": name, "sha": sha})
+            output.return_value = json.dumps([{"ref": name}])
+            publish.ensure_tag("owner/repo", tag, sha)
+            self.assertEqual(write.call_count, 1)
+
     def test_version_matches_tag_exactly(self):
         for value in ("1.2.3", "1.2.3-preview.1", "1.2.3-rc.1"):
             self.assertEqual(assets.check_version(value, "v" + value), value)
@@ -130,7 +216,9 @@ class ReleaseTests(unittest.TestCase):
     def test_publish_by_id_handles_stale_listings_and_retries(self):
         for version, scenario in (("1.2.3-preview.1", "preview"), ("1.2.3", "stable"),
                                   ("1.2.3-rc.1", "moved"), ("1.2.3", "backport"),
-                                  ("1.2.3", "resume"), ("1.2.3", "wrong-id")):
+                                  ("1.2.3", "resume"), ("1.2.3", "wrong-id"),
+                                  ("1.2.3-preview.2", "automatic"), ("1.2.3-rc.1", "lost-response"),
+                                  ("1.2.3-rc.1", "denied"), ("1.2.3-rc.1", "edited")):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
                 directory = root / "distribution"
@@ -158,13 +246,21 @@ class ReleaseTests(unittest.TestCase):
                     if args[0] == "git":
                         return revision
                     self.assertEqual(args[:2], ("gh", "api"))
+                    if "/git/matching-refs/" in args[-1]:
+                        return "[]"
                     if "/git/ref/tags/" in args[-1]:
                         tag_checks.append(tag)
+                        if scenario == "automatic":
+                            if len(tag_checks) == 1:
+                                raise publish.subprocess.CalledProcessError(1, "gh")
+                            return json.dumps({"ref": "refs/tags/" + tag, "object": {"type": "commit", "sha": revision}})
                         return json.dumps({"ref": "refs/tags/" + tag, "object": {"type": "tag", "sha": "tag-object"}})
                     if "/git/tags/" in args[-1]:
                         sha = "moved" if scenario == "moved" and len(tag_checks) > 1 else revision
                         return json.dumps({"object": {"type": "commit", "sha": sha}})
                     if args[-1] == endpoint + "/7":
+                        if scenario == "edited":
+                            return json.dumps({**record, "body": "changed " + record["body"]})
                         if scenario == "wrong-id":
                             return json.dumps({**record, "id": 8})
                         if len(uploads) == 8 and stale_assets:
@@ -173,19 +269,21 @@ class ReleaseTests(unittest.TestCase):
                         return json.dumps(record)
                     self.assertIn("--paginate", args)
                     # No newly created release appears in lists until the next run.
-                    listings = [record] if retrying else []
+                    listings = [record] if retrying or (scenario == "lost-response" and record) else []
                     if scenario == "backport":
                         listings.append({"tag_name": "v2.0.0", "prerelease": False, "draft": False})
                     return json.dumps([listings])
 
-                def mutate(args, **kwargs):
-                    self.assertEqual(args[:3], ["gh", "api", "--method"])
-                    self.assertEqual(args[-2:], ["--input", "-"])
-                    self.assertTrue(kwargs["check"])
-                    body = json.loads(kwargs["input"])
-                    if args[3] == "POST":
-                        self.assertEqual(args[4], endpoint)
+                def mutate(method, url, body):
+                    if url == "repos/owner/repo/git/refs":
+                        self.assertEqual((method, scenario), ("POST", "automatic"))
+                        self.assertEqual(body, {"ref": "refs/tags/" + tag, "sha": revision})
+                        return {"ref": body["ref"], "object": {"sha": revision}}
+                    if method == "POST":
+                        self.assertEqual(url, endpoint)
                         self.assertFalse(record)
+                        if scenario == "denied":
+                            raise publish.GitHubWriteError(method, url, Mock(status=403, getheader=lambda *_: ""))
                         self.assertEqual(body["tag_name"], tag)
                         self.assertEqual(body["target_commitish"], revision)
                         self.assertEqual(body["name"], "DataStudio " + version)
@@ -195,8 +293,10 @@ class ReleaseTests(unittest.TestCase):
                         self.assertIs(body["prerelease"], "-" in version)
                         record.update(**body, id=7, assets=[], html_url="untagged-placeholder")
                         writes.append("draft")
+                        if scenario == "lost-response":
+                            raise TimeoutError("response lost")
                     else:
-                        self.assertEqual(args[3:5], ["PATCH", endpoint + "/7"])
+                        self.assertEqual((method, url), ("PATCH", endpoint + "/7"))
                         self.assertEqual(8, len(record["assets"]))
                         self.assertGreaterEqual(len(tag_checks), 2)
                         self.assertFalse(stale_assets)
@@ -204,7 +304,7 @@ class ReleaseTests(unittest.TestCase):
                                                 "make_latest": str(scenario in ("stable", "resume")).lower()})
                         record.update(**body, html_url="fixture")
                         writes.append("publish")
-                    return Mock(stdout=json.dumps(record))
+                    return dict(record)
 
                 def upload(method, url, body, headers):
                     self.assertEqual(method, "POST")
@@ -227,15 +327,25 @@ class ReleaseTests(unittest.TestCase):
 
                 env = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF_TYPE": "tag", "GITHUB_REF_NAME": tag,
                        "GITHUB_SHA": revision, "GITHUB_REPOSITORY": "owner/repo", "GH_TOKEN": "fixture"}
-                with patch.dict(os.environ, env), patch.object(publish, "cargo_version", return_value=version), \
+                env["VERSION"] = version
+                if scenario == "automatic":
+                    env.update(GITHUB_REF_TYPE="branch", GITHUB_REF_NAME="main", BEFORE_SHA="e"*40)
+                with patch.dict(os.environ, env), patch.object(plan, "cargo_version", return_value=version), \
+                        patch.object(plan, "main_bump", return_value=True), \
                         patch.object(assets.candidate, "ROOT", root), patch.object(publish.time, "sleep"), \
                         patch.object(assets.candidate, "output", side_effect=output), \
-                        patch.object(publish.subprocess, "run", side_effect=mutate), \
+                        patch.object(publish, "github_write", side_effect=mutate) as write, \
                         patch.object(publish, "HTTPSConnection") as https:
                     https.return_value.request.side_effect = upload
                     response = https.return_value.getresponse.return_value
                     response.status = 201
-                    if scenario == "wrong-id":
+                    if scenario == "denied":
+                        with self.assertRaisesRegex(ValueError, "403"):
+                            publish.publish(directory)
+                        write.assert_called_once()
+                        https.assert_not_called()
+                        continue
+                    if scenario in ("wrong-id", "edited"):
                         with self.assertRaisesRegex(ValueError, "different release"):
                             publish.publish(directory)
                         https.assert_not_called()

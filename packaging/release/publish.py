@@ -2,17 +2,19 @@
 """Stage the binaries in a draft and publish after GitHub confirms every digest."""
 import argparse
 from contextlib import closing
-from http.client import HTTPSConnection
+from http.client import HTTPException, HTTPSConnection
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
 from urllib.parse import quote
 
 sys.dont_write_bytecode = True
-from assets import SUFFIXES, candidate, cargo_version, checked_inputs, checksums, filenames
+from assets import SUFFIXES, candidate, checked_inputs, checksums, filenames
+from plan import select_version
 
 
 def remote_assets(release, local):
@@ -55,13 +57,48 @@ def release_notes(version, marker):
     return "\n\n".join(part for part in (highlights, status, marker) if part)
 
 
-def change_release(method, endpoint, fields):
-    # Pass exactly one JSON document. Release notes can contain @, braces and quotes.
-    response = subprocess.run(["gh", "api", "--method", method, endpoint,
-                               "--header", "Content-Type: application/json", "--input", "-"],
-                              input=json.dumps(fields), text=True, capture_output=True,
-                              check=True, timeout=60)
-    return json.loads(response.stdout)
+class GitHubWriteError(ValueError):
+    def __init__(self, method, endpoint, response):
+        self.status = response.status
+        request_id = response.getheader("X-GitHub-Request-Id", "")
+        detail = f"HTTP {self.status}"
+        if re.fullmatch(r"[a-fA-F0-9:]{1,100}", request_id):
+            detail += f", request {request_id}"
+        if self.status == 403:
+            detail += ". Check contents write access and the release commit on main"
+        elif self.status == 422:
+            detail += ". Check the existing tag or draft and the version"
+        super().__init__(f"GitHub {method} {endpoint} failed ({detail})")
+
+
+def github_write(method, endpoint, fields):
+    # Never follow a redirect with the workflow token or print the response body.
+    body = json.dumps(fields).encode("utf-8")
+    headers = {"Authorization": "Bearer " + os.environ["GH_TOKEN"],
+               "User-Agent": "DataStudio-Release", "Accept": "application/vnd.github+json",
+               "Content-Type": "application/json", "Content-Length": str(len(body))}
+    with closing(HTTPSConnection("api.github.com", timeout=60)) as connection:
+        connection.request(method, "/" + endpoint, body=body, headers=headers)
+        response = connection.getresponse()
+        if response.status != {"POST": 201, "PATCH": 200}[method]:
+            raise GitHubWriteError(method, endpoint, response)
+        payload = response.read(1024 * 1024 + 1)
+        if len(payload) > 1024 * 1024:
+            raise ValueError("Unexpected GitHub release response size")
+        return json.loads(payload)
+
+
+def ensure_tag(repo, tag, revision):
+    # A workflow-created tag cannot be relied on to start another workflow.
+    # Create only a missing ref, then verify it in this same job.
+    endpoint = f"repos/{repo}/git"
+    name = "refs/tags/" + tag
+    matches = json.loads(candidate.output("gh", "api", f"{endpoint}/matching-refs/tags/{tag}"))
+    if not any(ref["ref"] == name for ref in matches):
+        created = github_write("POST", endpoint + "/refs", {"ref": name, "sha": revision})
+        if created["ref"] != name or created["object"]["sha"] != revision:
+            raise ValueError("GitHub did not create the expected version tag")
+        print(f"Created {tag} for tested commit {revision}")
 
 
 def upload_asset(repo, release_id, path):
@@ -85,27 +122,37 @@ def upload_asset(repo, release_id, path):
 
 def publish(directory):
     env = os.environ
-    if env["GITHUB_EVENT_NAME"] != "push" or env["GITHUB_REF_TYPE"] != "tag":
-        raise ValueError("Only the tag push job can write a draft")
-    tag = env["GITHUB_REF_NAME"]
-    version = cargo_version(tag)
+    if env["GITHUB_EVENT_NAME"] != "push":
+        raise ValueError("Only push events can publish")
+    version = select_version(env)
+    if not version or version != env["VERSION"]:
+        raise ValueError("The publish job must match the version selected for native builds")
+    tag = "v" + version
     repo = env["GITHUB_REPOSITORY"]
     revision = candidate.output("git", "rev-parse", "HEAD")
+    if revision != candidate.output("git", "rev-parse", env["GITHUB_SHA"] + "^{commit}"):
+        raise ValueError("The checked out commit differs from the tested revision")
     prerelease = "-" in version
 
     def verify_tag():
-        ref = json.loads(candidate.output("gh", "api", f"repos/{repo}/git/ref/tags/{tag}"))
+        # Newly created tag refs can take a moment to appear on a read replica.
+        for attempt in range(4):
+            try:
+                ref = json.loads(candidate.output("gh", "api", f"repos/{repo}/git/ref/tags/{tag}"))
+                break
+            except subprocess.CalledProcessError:
+                if attempt == 3:
+                    raise
+                time.sleep(2 ** attempt)
         if ref["ref"] != "refs/tags/" + tag:
             raise ValueError("GitHub did not return the exact tag")
         target = ref["object"]
         while target["type"] == "tag":
             annotated = json.loads(candidate.output("gh", "api", f"repos/{repo}/git/tags/{target['sha']}"))
             target = annotated["object"]
-        if (target["type"] != "commit" or target["sha"] != revision
-                or revision != candidate.output("git", "rev-parse", env["GITHUB_SHA"] + "^{commit}")):
+        if target["type"] != "commit" or target["sha"] != revision:
             raise ValueError("The current tag must point to the tested release revision")
 
-    verify_tag()
     packages = set().union(*(filenames(version, p) for p in SUFFIXES))
     checked_inputs(directory, packages | {"SHA256SUMS"})
     if (directory / "SHA256SUMS").read_bytes() != checksums(directory, packages).encode("ascii"):
@@ -113,6 +160,7 @@ def publish(directory):
     local = {name: directory / name for name in packages | {"SHA256SUMS"}}
     endpoint = f"repos/{repo}/releases"
     marker = f"<!-- DataStudio native release {tag} {revision} -->"
+    notes = release_notes(version, marker)
 
     def list_releases():
         # The /tags endpoint can omit a draft. Authenticated listings include drafts.
@@ -123,27 +171,49 @@ def publish(directory):
         release_id = release["id"]
         if (type(release_id) is not int or release_id <= 0
                 or (expected_id is not None and release_id != expected_id)
-                or release["tag_name"] != tag or marker not in (release["body"] or "")
+                or release["tag_name"] != tag or release["name"] != "DataStudio " + version
+                or (release["body"] or "").replace("\r\n", "\n") != notes
                 or release["target_commitish"] != revision or release["prerelease"] is not prerelease
                 or type(release["draft"]) is not bool):
             raise ValueError("This tag belongs to a different release")
         return release_id
 
-    # Look up a previous attempt once. A just-created draft may be missing from
-    # listings, and its public-facing URL can contain an untagged-* placeholder.
-    matches = [r for r in list_releases() if r["tag_name"] == tag or marker in (r.get("body") or "")]
-    if len(matches) > 1:
-        raise ValueError("Multiple releases already refer to this tag")
-    if matches:
-        release_id = check_identity(matches[0])
+    def existing_release():
+        matches = [r for r in list_releases() if r["tag_name"] == tag or marker in (r.get("body") or "")]
+        if len(matches) > 1:
+            raise ValueError("Multiple releases already refer to this tag")
+        if matches:
+            check_identity(matches[0])
+            return matches[0]
+        return None
+
+    existing = existing_release()
+    if env["GITHUB_REF_TYPE"] == "branch" and not existing:
+        ensure_tag(repo, tag, revision)
+    verify_tag()
+    if existing:
+        release_id = existing["id"]
     else:
-        created = change_release("POST", endpoint, {
-            "tag_name": tag, "target_commitish": revision, "name": "DataStudio " + version,
-            "body": release_notes(version, marker), "draft": True, "prerelease": prerelease,
-        })
+        try:
+            created = github_write("POST", endpoint, {
+                "tag_name": tag, "target_commitish": revision, "name": "DataStudio " + version,
+                "body": notes, "draft": True, "prerelease": prerelease,
+            })
+        except (GitHubWriteError, HTTPException, OSError, json.JSONDecodeError) as error:
+            if isinstance(error, GitHubWriteError) and error.status < 500 and error.status != 422:
+                raise
+            # The POST may already have succeeded. Retry only authenticated reads.
+            for delay in (1, 2, 4):
+                time.sleep(delay)
+                created = existing_release()
+                if created:
+                    break
+            else:
+                raise
         release_id = check_identity(created)
         if not created["draft"]:
             raise ValueError("GitHub did not create a private draft")
+        print(f"Confirmed private draft {release_id} for {tag}")
     resource = f"{endpoint}/{release_id}"
 
     def read_release(*, complete=False, published=False):
@@ -176,7 +246,7 @@ def publish(directory):
         raise ValueError("Release visibility changed during upload")
     make_latest = not prerelease and eligible_for_latest(version, list_releases())
     verify_tag()
-    updated = change_release("PATCH", resource, {
+    updated = github_write("PATCH", resource, {
         "draft": False, "prerelease": prerelease, "make_latest": str(make_latest).lower(),
     })
     check_identity(updated, release_id)

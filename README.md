@@ -12,16 +12,16 @@
 
 ## Download
 
-**0.2.0 Preview 1** · [What’s new](https://github.com/ThantThureinHtut/Database-Studio/releases/tag/v0.2.0-preview.1) · [Checksums](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.2.0-preview.1/SHA256SUMS) · [All releases](https://github.com/ThantThureinHtut/Database-Studio/releases)
+**0.2.0 Preview 2** · [What’s new](https://github.com/ThantThureinHtut/Database-Studio/releases/tag/v0.2.0-preview.2) · [Checksums](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.2.0-preview.2/SHA256SUMS) · [All releases](https://github.com/ThantThureinHtut/Database-Studio/releases)
 
 | Platform | Download | How to open |
 | --- | --- | --- |
-| macOS 15+, Apple Silicon | [Apple Silicon DMG](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.2.0-preview.1/DataStudio-0.2.0-preview.1-macos-arm64.dmg) | Open the image and drag DataStudio to Applications. |
-| macOS 15+, Intel | [Intel DMG](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.2.0-preview.1/DataStudio-0.2.0-preview.1-macos-x86_64.dmg) | Check **About This Mac** for the processor, then copy the app to Applications. |
-| Windows 11 x64 | [Windows Setup](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.2.0-preview.1/DataStudio-0.2.0-preview.1-windows-x64-setup.exe) | Install for your account and open DataStudio from the Start menu. |
-| Windows 11 x64 | [Portable ZIP](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.2.0-preview.1/DataStudio-0.2.0-preview.1-windows-x64-portable.zip) | Extract the entire folder, then run DataStudio.exe. |
-| Ubuntu 24.04 amd64 | [Ubuntu DEB](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.2.0-preview.1/DataStudio-0.2.0-preview.1-ubuntu-amd64.deb) | Open the package in App Center. |
-| Compatible Linux x86-64 | [AppImage](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.2.0-preview.1/DataStudio-0.2.0-preview.1-linux-x86_64.AppImage) | Mark the file executable and open it. |
+| macOS 15+, Apple Silicon | [Apple Silicon DMG](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.2.0-preview.2/DataStudio-0.2.0-preview.2-macos-arm64.dmg) | Open the image and drag DataStudio to Applications. |
+| macOS 15+, Intel | [Intel DMG](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.2.0-preview.2/DataStudio-0.2.0-preview.2-macos-x86_64.dmg) | Check **About This Mac** for the processor, then copy the app to Applications. |
+| Windows 11 x64 | [Windows Setup](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.2.0-preview.2/DataStudio-0.2.0-preview.2-windows-x64-setup.exe) | Install for your account and open DataStudio from the Start menu. |
+| Windows 11 x64 | [Portable ZIP](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.2.0-preview.2/DataStudio-0.2.0-preview.2-windows-x64-portable.zip) | Extract the entire folder, then run DataStudio.exe. |
+| Ubuntu 24.04 amd64 | [Ubuntu DEB](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.2.0-preview.2/DataStudio-0.2.0-preview.2-ubuntu-amd64.deb) | Open the package in App Center. |
+| Compatible Linux x86-64 | [AppImage](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.2.0-preview.2/DataStudio-0.2.0-preview.2-linux-x86_64.AppImage) | Mark the file executable and open it. |
 
 Use sample data for this preview. Mac apps use local signatures without Apple notarization. The Windows and Linux packages have no publisher signature. Check the download against **SHA256SUMS**. Follow your system’s security warnings.
 
@@ -35,7 +35,7 @@ DataStudio now checks GitHub on startup and every six hours. Choose **Update Dat
 
 - Open a blank SQL editor with less waiting and memory use. Search for database objects, folders and files with fuzzy Quick Open.
 - Explore query history, SQL previews and the [built-in guide](docs/desktop-guide.md).
-- Adjust your grid, editor, toolbars and themes. The full packages include 64 Bearded themes. The extra [standalone Windows EXE](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.2.0-preview.1/DataStudio-0.2.0-preview.1-windows-x64.exe) keeps older update clients compatible and omits the optional theme pack.
+- Adjust your grid, editor, toolbars and themes. The full packages include 64 Bearded themes. The extra [standalone Windows EXE](https://github.com/ThantThureinHtut/Database-Studio/releases/download/v0.2.0-preview.2/DataStudio-0.2.0-preview.2-windows-x64.exe) keeps older update clients compatible and omits the optional theme pack.
 
 ### Install or uninstall on Windows
 
@@ -46,8 +46,8 @@ Open **Windows Setup** and follow the wizard. It installs for your Windows accou
 The AppImage uses your system’s desktop graphics libraries and Vulkan driver. It requires glibc 2.39 or later. Run these commands in the folder containing the download.
 
 ```bash
-chmod +x DataStudio-0.2.0-preview.1-linux-x86_64.AppImage
-./DataStudio-0.2.0-preview.1-linux-x86_64.AppImage
+chmod +x DataStudio-0.2.0-preview.2-linux-x86_64.AppImage
+./DataStudio-0.2.0-preview.2-linux-x86_64.AppImage
 ```
 
 If FUSE is unavailable, add `--appimage-extract-and-run` to the second command. [AppImage launch guide](https://docs.appimage.org/user-guide/run-appimages.html)

@@ -4,13 +4,21 @@ DataStudio ships by platform and architecture. A passing build qualifies that ar
 
 ## Publish a version tag
 
-Set the version in `Cargo.toml` and refresh `Cargo.lock`. Add release highlights in `docs/releases/<version>.md`, update the README download links for the new version and run `python3 tests/release-assets.py`. Commit the release files before tagging. Use `v` followed by that exact version, for example `v0.2.0-preview.1`. Version tags support prereleases and omit SemVer build metadata. Restrict creation and changes of release tags to trusted maintainers in GitHub repository rules. Pushing a tag starts the [release workflow](../.github/workflows/release.yml), which builds and tests the tag’s source. It publishes on GitHub after all required native, dependency and database security checks pass.
+To release on all four native runners, push one reviewed change to `main` with the following files.
+
+1. Increase the DataStudio version in `Cargo.toml` and update `Cargo.lock`. Use a higher SemVer such as `0.2.0-preview.2` without build metadata.
+2. Add a **new** nonempty file named `docs/releases/<version>.md` and update the README download links. The new file and the version increase together signal a release.
+3. Run `python3.12 tests/release-assets.py` and `make check`. Push to `main` and watch [Release packages](https://github.com/ThantThureinHtut/Database-Studio/actions/workflows/release.yml). No manual tag, draft, file upload or personal access token is needed.
+
+The [release plan](../packaging/release/plan.py) compares the version to the commit before the push. An unchanged or lower version skips release builds. A higher version with missing notes or a mismatched lockfile fails before packaging. Manual runs only produce test artifacts. The explicit version tag path still works for a reviewed commit already on main. Push the exact `v<version>` tag only when using that separate path. Protect main and version tags and limit write access to trusted maintainers.
 
 The release includes two macOS DMGs, a Windows installer, a Windows portable ZIP, a standalone Windows EXE for legacy update clients, the Ubuntu DEB, the Linux x86-64 AppImage and one `SHA256SUMS` file. Mac packages currently use local signatures. Windows and Linux files lack a publisher signature. Keep this signing status visible in the release notes.
 
-The publisher verifies the tag commit, creates a draft and keeps its numeric GitHub release ID. It checks every asset against the local digest before publishing. A failed run can resume a matching draft by ID. Never repoint a released tag or replace a mismatched file. Re-run failed jobs for a transient upload error. For a source change, select a new version and tag.
+Only the final [publisher](../packaging/release/publish.py) receives repository write access. It runs after all native, dependency and database security checks. On a main release it creates the missing tag at the tested commit and reads it back in the same job. It never moves an existing tag. The job verifies the draft ID, tag, commit, notes, preview status and file hashes before publishing. It checks all eight files again after publication.
 
-Use **Run workflow** from GitHub Actions to test packaging and checks before pushing a tag. Manual runs store the packages as workflow artifacts. Preview builds can offer newer previews and stable releases. Stable builds check GitHub’s latest stable release. [App update behavior](native-ui.md#check-for-app-updates)
+A lost draft response triggers read-only checks for the matching draft. For an interrupted upload, re-run **failed jobs** to resume the matching draft with the same verified packages. Never replace a conflicting file. For HTTP 403, check the workflow's contents write permission, tag rules and release commit on main. For HTTP 422, check existing tags and releases. Keep the GitHub request ID for troubleshooting. For source changes, select a new higher version.
+
+Use **Run workflow** from GitHub Actions to test packaging and checks before releasing. Manual runs store the packages as workflow artifacts. Preview builds can offer newer previews and stable releases. Stable builds check GitHub’s latest stable release. [App update behavior](native-ui.md#check-for-app-updates)
 
 ## Build and check
 

@@ -4,7 +4,7 @@ DataStudio uses GPUI and Rust for the native workbench. The app offers six offli
 
 ## Check for app updates
 
-The first public 0.1.0 preview needs a one-time [manual download](../README.md#download). In 0.2.0 Preview 1, the app checks GitHub about five seconds after launch and every six hours while open. A preview can receive a newer preview or stable version. A stable build offers stable updates only. There is no sign-in.
+The first public 0.1.0 preview needs a one-time [manual download](../README.md#download). Starting with 0.2.0 Preview 1, the app checks GitHub about five seconds after launch and every six hours while open. A preview can receive a newer preview or stable version. A stable build offers stable updates only. There is no sign-in.
 
 1. Click **Update DataStudio** or the download icon in a compact window. Choose **What’s New…** to review the release or **Download Update** to choose a package. You can also use **Settings → Appearance & Behavior → Updates → Check for Updates**.
 2. Choose your package and select a folder. You can cancel from the toolbar. The app checks the size and GitHub SHA-256 digest, refuses to overwrite a file and reveals the verified download. Older packages without a digest open in the browser. If downloads are blocked, use **Releases…** and compare the download with the release’s **SHA256SUMS** file.
